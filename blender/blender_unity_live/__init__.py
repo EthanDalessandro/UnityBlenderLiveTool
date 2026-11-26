@@ -25,12 +25,22 @@ from bpy.props import BoolProperty, EnumProperty, IntProperty, PointerProperty, 
 from mathutils import Matrix, Quaternion
 
 from .protocol import Frames, MAX_FRAME, encode, encode_mesh
-from .preview import configure_preview_area, find_preview_area, is_preview_area, preview, tag_preview_areas
+from .preview import (
+    OVERLAY_HEADER_HEIGHT,
+    OVERLAY_MARGIN,
+    OVERLAY_MIN_WIDTH,
+    configure_preview_area,
+    find_preview_area,
+    is_preview_area,
+    preview,
+    tag_preview_areas,
+)
 
 ID_KEY = "_bul_id"
 _bridge = None
 _paused = False
 _scene_ids = {}
+_keymaps = []
 _transform_fields = {"position", "rotation", "scale"}
 
 
@@ -283,8 +293,6 @@ class Bridge:
         self.full = True
         self.port = scene.bul_settings.port
         self.last_unit = _unit(scene)
-        self.received = 0
-        self.sent = 0
         self.ui_dirty = True
         self.next_redraw = 0
         self.preview_dirty = False
@@ -503,11 +511,17 @@ class Bridge:
         if not self.progressive:
             return
         settings = self.scene.bul_settings
-        value = (settings.unity_preview, settings.preview_width)
+        value = (settings.unity_preview, settings.preview_width, settings.preview_fps, settings.preview_quality)
         if value == self.preview_request:
             return
         self.preview_request = value
-        self.queue(dict(self.envelope("preview_request"), previewEnabled=value[0], previewWidth=value[1]))
+        self.queue(dict(
+            self.envelope("preview_request"),
+            previewEnabled=value[0],
+            previewWidth=value[1],
+            previewFps=value[2],
+            previewQuality=value[3],
+        ))
         if value[0]:
             preview.subscribe(self.scene)
         else:
@@ -646,7 +660,6 @@ class Bridge:
                 self.baseline, self.geometry, self.materials = previous
                 _all_geometry_dirty = True
                 raise
-            self.sent += len(changed)
             self.ui_dirty = True
             self.full = False
 
@@ -888,7 +901,6 @@ class Bridge:
                     self.baseline, self.geometry, self.materials = previous
                     _all_geometry_dirty = True
                     raise
-            self.received += len(records)
             self.ui_dirty = True
         finally:
             _applying = False
@@ -947,6 +959,8 @@ def _apply_payload(obj, record, unit):
         mesh = bpy.data.meshes.new(obj.name + "_LiveMesh")
         mesh.from_pydata(points, [], faces)
         mesh.update()
+        if slots and len(slots) == len(mesh.polygons):
+            mesh.polygons.foreach_set("material_index", slots)
         for polygon in mesh.polygons:
             polygon.use_smooth = True
         uv = payload.get("uv", [])
@@ -1035,6 +1049,11 @@ def _file_loaded(*_args):
     _stop()
 
 
+@persistent
+def _save_pre(*_args):
+    preview.cleanup_stream_image()
+
+
 def _timer():
     global _bridge, _all_geometry_dirty
     scene = getattr(bpy.context, "scene", None)
@@ -1064,7 +1083,7 @@ def _timer():
         mode = active_scene.bul_settings.preview_mode if active_scene else "WINDOW"
         tag_preview_areas(getattr(bpy.context, "window_manager", None), mode)
         bridge.preview_dirty = False
-        bridge.next_preview_redraw = now + .08
+        bridge.next_preview_redraw = now + .016
     if bridge.ui_dirty and now >= bridge.next_redraw:
         wm = getattr(bpy.context, "window_manager", None)
         for window in wm.windows if wm else []:
@@ -1073,7 +1092,7 @@ def _timer():
                     area.tag_redraw()
         bridge.ui_dirty = False
         bridge.next_redraw = now + .25
-    return .02
+    return .016 if active_scene and active_scene.bul_settings.unity_preview else .02
 
 
 def _stop():
@@ -1110,7 +1129,109 @@ class BUL_Settings(bpy.types.PropertyGroup):
         default="WINDOW",
         update=_preview_mode_updated,
     )
-    preview_width: IntProperty(name="Largeur de l’aperçu", min=256, max=1280, default=512)
+    preview_width: IntProperty(name="Largeur de l’aperçu", min=256, max=1920, default=640)
+    preview_fps: IntProperty(name="FPS max", min=5, max=30, default=24)
+    preview_quality: IntProperty(name="Qualité JPEG", min=40, max=95, default=82)
+    preview_overlay_x: IntProperty(name="Position X", default=16, min=0, max=16384)
+    preview_overlay_y: IntProperty(name="Position Y", default=24, min=0, max=16384)
+    preview_overlay_width: IntProperty(name="Taille d’affichage", default=480, min=120, max=4096)
+
+
+class BUL_OT_preview_interact(bpy.types.Operator):
+    bl_idname = "bul.preview_interact"
+    bl_label = "Ajuster l’aperçu Unity"
+    bl_options = {"INTERNAL"}
+
+    @classmethod
+    def poll(cls, context):
+        return (context.area is not None and context.area.type == "VIEW_3D"
+                and context.region is not None and context.scene is not None
+                and context.scene.bul_settings.unity_preview
+                and context.scene.bul_settings.preview_mode == "VIEWPORT")
+
+    def invoke(self, context, event):
+        handle = preview.hit_test_overlay(context.scene, context.region, event.mouse_region_x, event.mouse_region_y)
+        if handle is None:
+            return {"PASS_THROUGH"}
+        rect = preview.overlay_rect(context.scene, context.region)
+        if rect is None:
+            return {"PASS_THROUGH"}
+        settings = context.scene.bul_settings
+        self.handle = handle
+        self.start_rect = rect
+        self.start_mouse = (event.mouse_region_x, event.mouse_region_y)
+        self.orig_values = (settings.preview_overlay_x, settings.preview_overlay_y, settings.preview_overlay_width)
+        preview.active_handle = handle
+        if context.window is not None:
+            context.window.cursor_modal_set("HAND" if handle == "MOVE" else "SCROLL_XY")
+        context.area.tag_redraw()
+        context.window_manager.modal_handler_add(self)
+        return {"RUNNING_MODAL"}
+
+    def modal(self, context, event):
+        scene = context.scene
+        region = context.region
+        if scene is None or region is None:
+            return self._finish(context, {"CANCELLED"})
+        settings = scene.bul_settings
+        if event.type == "MOUSEMOVE":
+            sx, sy, sw, sh = self.start_rect
+            dx = event.mouse_region_x - self.start_mouse[0]
+            dy = event.mouse_region_y - self.start_mouse[1]
+            if self.handle == "MOVE":
+                max_x = max(OVERLAY_MARGIN, region.width - sw - OVERLAY_MARGIN)
+                max_y = max(OVERLAY_MARGIN, region.height - sh - OVERLAY_HEADER_HEIGHT - OVERLAY_MARGIN)
+                settings.preview_overlay_x = max(OVERLAY_MARGIN, min(sx + dx, max_x))
+                settings.preview_overlay_y = max(OVERLAY_MARGIN, min(sy + dy, max_y))
+            else:
+                tex_w, tex_h = preview.size
+                aspect = tex_w / max(1, tex_h)
+                if self.handle in {"BR", "TR"}:
+                    anchor_x = sx
+                    cand_w_x = sw + dx
+                    max_w_x = region.width - OVERLAY_MARGIN - anchor_x
+                else:
+                    anchor_x = sx + sw
+                    cand_w_x = sw - dx
+                    max_w_x = anchor_x - OVERLAY_MARGIN
+
+                if self.handle in {"TL", "TR"}:
+                    anchor_y = sy
+                    cand_h_y = sh + dy
+                    max_h_y = region.height - OVERLAY_MARGIN - OVERLAY_HEADER_HEIGHT - anchor_y
+                else:
+                    anchor_y = sy + sh + OVERLAY_HEADER_HEIGHT
+                    cand_h_y = sh - dy
+                    max_h_y = anchor_y - OVERLAY_HEADER_HEIGHT - OVERLAY_MARGIN
+
+                cand_w_y = cand_h_y * aspect
+                chosen = cand_w_x if abs(cand_w_x - sw) >= abs(cand_w_y - sw) else cand_w_y
+                max_w = max(OVERLAY_MIN_WIDTH, min(max_w_x, max_h_y * aspect))
+                new_w = max(OVERLAY_MIN_WIDTH, min(int(round(chosen)), int(round(max_w))))
+                new_h = max(1, int(round(new_w / aspect)))
+                new_x = anchor_x if self.handle in {"BR", "TR"} else anchor_x - new_w
+                new_y = anchor_y if self.handle in {"TL", "TR"} else anchor_y - OVERLAY_HEADER_HEIGHT - new_h
+                settings.preview_overlay_width = new_w
+                settings.preview_overlay_x = max(OVERLAY_MARGIN, new_x)
+                settings.preview_overlay_y = max(OVERLAY_MARGIN, new_y)
+            tag_preview_areas(context.window_manager, "VIEWPORT")
+            return {"RUNNING_MODAL"}
+        if event.type == "LEFTMOUSE" and event.value == "RELEASE":
+            return self._finish(context, {"FINISHED"})
+        if event.type in {"RIGHTMOUSE", "ESC"} and event.value == "PRESS":
+            ox, oy, ow = self.orig_values
+            settings.preview_overlay_x = ox
+            settings.preview_overlay_y = oy
+            settings.preview_overlay_width = ow
+            return self._finish(context, {"CANCELLED"})
+        return {"RUNNING_MODAL"}
+
+    def _finish(self, context, result):
+        preview.active_handle = None
+        if context.window is not None:
+            context.window.cursor_modal_restore()
+        tag_preview_areas(context.window_manager, "VIEWPORT")
+        return result
 
 
 class BUL_OT_open_preview_docked(bpy.types.Operator):
@@ -1216,10 +1337,15 @@ class BUL_PT_panel(bpy.types.Panel):
         if settings.unity_preview:
             layout.prop(settings, "preview_mode", text="Mode")
             layout.prop(settings, "preview_width")
+            row = layout.row(align=True)
+            row.prop(settings, "preview_fps")
+            row.prop(settings, "preview_quality")
             if settings.preview_mode == "WINDOW":
                 row = layout.row(align=True)
                 row.operator("bul.open_preview_docked", icon="VIEW_CAMERA")
                 row.operator("bul.open_preview_window", icon="WINDOW")
+            else:
+                layout.label(text="Coins : taille · Barre : déplacer")
             if preview.status:
                 layout.label(text=preview.status)
         else:
@@ -1236,6 +1362,7 @@ _CLASSES = (
     BUL_OT_stop,
     BUL_OT_open_preview_docked,
     BUL_OT_open_preview_window,
+    BUL_OT_preview_interact,
     BUL_PT_panel,
 )
 
@@ -1249,11 +1376,18 @@ def register():
         bpy.utils.register_class(cls)
     bpy.types.Scene.bul_settings = PointerProperty(type=BUL_Settings)
     preview.ensure_editor_handler()
+    wm = getattr(bpy.context, "window_manager", None)
+    kc = wm.keyconfigs.addon if wm else None
+    if kc is not None:
+        km = kc.keymaps.new(name="3D View", space_type="VIEW_3D")
+        kmi = km.keymap_items.new("bul.preview_interact", "LEFTMOUSE", "PRESS", head=True)
+        _keymaps.append((km, kmi))
     bpy.app.timers.register(_timer, first_interval=.1, persistent=True)
     for handlers, callback in ((bpy.app.handlers.depsgraph_update_post, _depsgraph_changed),
                                (bpy.app.handlers.undo_post, _undo_changed),
                                (bpy.app.handlers.redo_post, _undo_changed),
-                               (bpy.app.handlers.load_pre, _file_loaded)):
+                               (bpy.app.handlers.load_pre, _file_loaded),
+                               (bpy.app.handlers.save_pre, _save_pre)):
         if callback not in handlers:
             handlers.append(callback)
 
@@ -1261,13 +1395,17 @@ def register():
 def unregister():
     _stop()
     preview.shutdown()
+    for km, kmi in _keymaps:
+        km.keymap_items.remove(kmi)
+    _keymaps.clear()
     if bpy.app.timers.is_registered(_timer):
         bpy.app.timers.unregister(_timer)
     _scene_ids.clear()
     for handlers, callback in ((bpy.app.handlers.depsgraph_update_post, _depsgraph_changed),
                                (bpy.app.handlers.undo_post, _undo_changed),
                                (bpy.app.handlers.redo_post, _undo_changed),
-                               (bpy.app.handlers.load_pre, _file_loaded)):
+                               (bpy.app.handlers.load_pre, _file_loaded),
+                               (bpy.app.handlers.save_pre, _save_pre)):
         if callback in handlers:
             handlers.remove(callback)
     if hasattr(bpy.types.Scene, "bul_settings"):

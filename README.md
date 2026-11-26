@@ -28,7 +28,7 @@ https://github.com/EthanDalessandro/UnityBlenderLiveTool.git?path=/unity
 ## Utilisation
 
 - **Unity :** **Tools → Blender Unity Live** (port par défaut `9876`).
-- **Blender :** panneau latéral **N → Unity Live** (inclut une vue d'aperçu caméra Unity dockable/détachable ou en incrustation Vue 3D, jusqu'à `1280 px` ; suit la vue `Scene` active d'Unity par défaut, y compris en Mode Prefab, ou se verrouille sur la caméra choisie dans Unity).
+- **Blender :** panneau latéral **N → Unity Live** (inclut une vue d'aperçu caméra Unity dockable/détachable ou en incrustation Vue 3D redimensionnable par les coins et déplaçable par la barre de titre, en JPEG + MSAA + FPS adaptatif jusqu'à `1920 px` / `30 FPS` ; suit la vue `Scene` active d'Unity par défaut, y compris en Mode Prefab, ou se verrouille sur la caméra choisie dans Unity).
 - **Mode Prefab Unity :** ouvrir un Prefab en édition (**Prefab Mode**) puis cliquer sur **Lier ce Prefab à Blender** dans **Tools → Blender Unity Live** ; `Ctrl+S` sauvegarde le Prefab et met à jour toutes ses instances.
 - Garder la racine liée (`LiveLinkRoot`) à la racine de la scène ou du Prefab Unity avec Position `(0, 0, 0)`, Rotation `(0, 0, 0)` et Scale `(1, 1, 1)`.
 

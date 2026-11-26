@@ -166,7 +166,8 @@ namespace BlenderUnityLive.Editor
                                     offset = newline + 1;
                                 }
                             }
-                            else Thread.Sleep(2);
+                            else if (outgoing.IsEmpty && Volatile.Read(ref latestPreview) == null)
+                                Thread.Sleep(2);
                         }
                     }
                 }

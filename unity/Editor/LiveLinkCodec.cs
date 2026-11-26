@@ -79,21 +79,19 @@ namespace BlenderUnityLive.Editor
             return childObject;
         }
 
-        public static Dictionary<string, RecordState> Capture(LiveLinkRoot root) => Capture(root, serializeSignatures: true);
-
-        internal static Dictionary<string, RecordState> Capture(LiveLinkRoot root, bool serializeSignatures)
+        public static Dictionary<string, RecordState> Capture(LiveLinkRoot root)
         {
             var markers = Discover(root);
             var result = new Dictionary<string, RecordState>(markers.Count);
-            var materialCache = serializeSignatures ? null : new Dictionary<Material, MaterialRecord>();
+            var materialCache = new Dictionary<Material, MaterialRecord>();
             foreach (var pair in markers)
-                result.Add(pair.Key, CaptureObject(root, pair.Value, serializeSignatures: serializeSignatures, materialCache: materialCache));
+                result.Add(pair.Key, CaptureObject(root, pair.Value, materialCache: materialCache));
             return result;
         }
 
         /// <summary>Capture one already-discovered object after an incoming delta.</summary>
         internal static RecordState CaptureObject(LiveLinkRoot root, LiveLinkObject marker, bool includeGeometry = true,
-            bool includeMaterials = true, bool serializeSignatures = false, Dictionary<Material, MaterialRecord> materialCache = null)
+            bool includeMaterials = true, Dictionary<Material, MaterialRecord> materialCache = null)
         {
             GameObject go = marker.gameObject;
             Transform t = marker.transform;
@@ -127,7 +125,6 @@ namespace BlenderUnityLive.Editor
                 color = new[] { light.color.r, light.color.g, light.color.b }, energy = light.intensity * (light.type == LightType.Directional ? 1 : 100),
                 range = light.range, spotAngle = light.spotAngle
             };
-            string metadata = serializeSignatures ? LiveLinkJson.RecordJson(record) : null;
             string geometry = "";
             if (filter != null)
             {
@@ -138,11 +135,7 @@ namespace BlenderUnityLive.Editor
                     record.materials = ExportMaterials(renderer != null ? renderer.sharedMaterials : Array.Empty<Material>(), materialCache);
                 }
             }
-            return new RecordState
-            {
-                Record = record, Metadata = metadata, Geometry = geometry,
-                Materials = serializeSignatures && record.materials != null ? LiveLinkJson.MaterialsJson(record.materials) : ""
-            };
+            return new RecordState { Record = record, Geometry = geometry };
         }
 
         static float[] Vector(Vector3 v) => new[] { v.x, v.y, v.z };
@@ -171,12 +164,6 @@ namespace BlenderUnityLive.Editor
                 if (m != null && cache != null) cache.Add(m, result[i]);
             }
             return result;
-        }
-
-        public static void Apply(LiveLinkRoot root, SyncMessage message)
-        {
-            using var work = new ApplyWork(root, message, null);
-            while (!work.Step()) { }
         }
 
         internal sealed class ProgressiveState

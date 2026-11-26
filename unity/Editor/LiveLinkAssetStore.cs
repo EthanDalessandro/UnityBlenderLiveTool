@@ -217,12 +217,8 @@ namespace BlenderUnityLive.Editor
 
         internal static string RunInteractiveCleanup()
         {
-            if (EditorApplication.isPlayingOrWillChangePlaymode)
-                throw new InvalidOperationException("Quitter le mode Play avant de nettoyer.");
-            if (EditorApplication.isCompiling)
-                throw new InvalidOperationException("Attendre la fin de la compilation avant de nettoyer.");
-            if (LiveLinkService.IsImporting || LiveLinkService.IsStreaming)
-                throw new InvalidOperationException("Attendre la fin de la synchronisation avant de nettoyer.");
+            if (EditorApplication.isPlayingOrWillChangePlaymode || EditorApplication.isCompiling || LiveLinkService.IsBusy)
+                throw new InvalidOperationException("Attendre la fin du mode Play, de la compilation ou de la synchronisation avant de nettoyer.");
 
             List<LiveLinkRoot> loadedRoots = CollectLoadedRoots();
             Dictionary<LiveLinkRoot, HashSet<string>> legacyByRoot = FindLegacyRoots(loadedRoots);
@@ -357,10 +353,15 @@ namespace BlenderUnityLive.Editor
                 foreach (GameObject rootGo in scene.GetRootGameObjects())
                     CollectUsedAssetsInHierarchy(rootGo, used);
             }
+            AddAssetsFromOpenPrefabStage(used);
+            return used;
+        }
+
+        static void AddAssetsFromOpenPrefabStage(HashSet<Object> used)
+        {
             PrefabStage stage = PrefabStageUtility.GetCurrentPrefabStage();
             if (stage != null && stage.prefabContentsRoot != null)
                 CollectUsedAssetsInHierarchy(stage.prefabContentsRoot, used);
-            return used;
         }
 
         static void CollectUsedAssetsInHierarchy(GameObject rootGo, HashSet<Object> used)
@@ -582,16 +583,12 @@ namespace BlenderUnityLive.Editor
                     paths.Add(path);
                 }
             }
-            PrefabStage stage = PrefabStageUtility.GetCurrentPrefabStage();
-            if (stage != null && stage.prefabContentsRoot != null)
+            var usedInStage = new HashSet<Object>();
+            AddAssetsFromOpenPrefabStage(usedInStage);
+            foreach (Object obj in usedInStage)
             {
-                var usedInStage = new HashSet<Object>();
-                CollectUsedAssetsInHierarchy(stage.prefabContentsRoot, usedInStage);
-                foreach (Object obj in usedInStage)
-                {
-                    string path = AssetDatabase.GetAssetPath(obj);
-                    if (!string.IsNullOrEmpty(path)) paths.Add(path);
-                }
+                string path = AssetDatabase.GetAssetPath(obj);
+                if (!string.IsNullOrEmpty(path)) paths.Add(path);
             }
             return paths;
         }

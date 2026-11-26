@@ -55,8 +55,7 @@ namespace BlenderUnityLive.Editor
             {
                 EditorGUILayout.Space();
                 EditorGUILayout.LabelField("État", "Prefab non lié");
-                using (new EditorGUI.DisabledScope(EditorApplication.isPlayingOrWillChangePlaymode || EditorApplication.isCompiling ||
-                    LiveLinkService.IsImporting || LiveLinkService.IsStreaming))
+                using (new EditorGUI.DisabledScope(LiveLinkService.IsBusy))
                 {
                     if (GUILayout.Button("Lier ce Prefab à Blender"))
                     {
@@ -106,13 +105,11 @@ namespace BlenderUnityLive.Editor
                 if (inPrefab)
                 {
                     EditorGUILayout.HelpBox("Mode Prefab actif : les modifications Blender mettent à jour ce prefab en direct. Enregistrer le prefab (Ctrl+S) pour propager aux instances.", MessageType.None);
-                    using (new EditorGUI.DisabledScope(EditorApplication.isPlayingOrWillChangePlaymode || EditorApplication.isCompiling ||
-                        LiveLinkService.IsImporting || LiveLinkService.IsStreaming))
+                    using (new EditorGUI.DisabledScope(LiveLinkService.IsBusy))
                     {
-                        if (GUILayout.Button("Délier ce Prefab") &&
-                            EditorUtility.DisplayDialog("Délier ce Prefab", "Les marqueurs Blender Unity Live seront retirés de ce prefab. Les maillages, matériaux et le GUID du prefab restent intacts.", "Délier", "Annuler"))
+                        if (GUILayout.Button("Délier ce Prefab"))
                         {
-                            try { LiveLinkService.UnlinkCurrentPrefab(); actionError = ""; actionNotice = ""; }
+                            try { if (LiveLinkService.ConfirmAndUnlinkCurrentPrefab()) { actionError = ""; actionNotice = ""; } }
                             catch (Exception ex) { actionError = ex.Message; actionNotice = ""; }
                         }
                     }
@@ -130,8 +127,7 @@ namespace BlenderUnityLive.Editor
                     EditorGUILayout.HelpBox("Seuls les descendants de la racine liée sont synchronisés. Créer un objet sous cette racine ou lier la sélection pour l'envoyer à Blender.", MessageType.None);
                 }
             }
-            using (new EditorGUI.DisabledScope(EditorApplication.isPlayingOrWillChangePlaymode || EditorApplication.isCompiling ||
-                LiveLinkService.IsImporting || LiveLinkService.IsStreaming))
+            using (new EditorGUI.DisabledScope(LiveLinkService.IsBusy))
             {
                 if (GUILayout.Button("Nettoyer les données inutilisées"))
                 {

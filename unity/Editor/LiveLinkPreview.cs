@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
+using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 using UnityEngine.SceneManagement;
 using Object = UnityEngine.Object;
@@ -13,28 +14,44 @@ namespace BlenderUnityLive.Editor
 {
     internal static class LiveLinkPreview
     {
-        const double FrameInterval = .2;
+        const double IdleInterval = .25;
+        const double ActiveWindow = 1.0;
         static bool enabled, reading, preferAsync;
         static int generation;
-        static int width = 512;
+        static int width = 640;
+        static int targetFps = 24;
+        static int jpegQuality = 82;
         static double nextFrame;
+        static double activeUntil;
         static Camera fallbackCamera;
         static Camera sceneViewMirror;
         static RenderTexture target;
+        static RenderTexture resolvedTarget;
         static Texture2D cpuTexture;
         static Task<string> encoding;
         static string lastStatus;
+        static Vector3 lastCamPos;
+        static Quaternion lastCamRot;
+        static float lastCamFov;
+        static float lastCamOrthoSize;
+        static bool lastCamOrtho;
+        static bool hasLastCamPose;
 
         internal static Camera SelectedCamera { get; set; }
 
-        internal static void Configure(bool request, int requestedWidth)
+        internal static void NotifyActivity() => activeUntil = EditorApplication.timeSinceStartup + ActiveWindow;
+
+        internal static void Configure(bool request, int requestedWidth, int requestedFps = 24, int requestedQuality = 82)
         {
             if (!request) { Stop(); return; }
-            width = Mathf.Clamp(requestedWidth, 256, 1280);
+            width = Mathf.Clamp(requestedWidth, 256, 1920);
+            targetFps = Mathf.Clamp(requestedFps > 0 ? requestedFps : 24, 5, 30);
+            jpegQuality = Mathf.Clamp(requestedQuality > 0 ? requestedQuality : 82, 40, 95);
             if (!enabled) preferAsync = SystemInfo.supportsAsyncGPUReadback;
             enabled = true;
             nextFrame = 0;
             lastStatus = null;
+            NotifyActivity();
         }
 
         internal static void Stop()
@@ -44,6 +61,7 @@ namespace BlenderUnityLive.Editor
             encoding = null;
             lastStatus = null;
             fallbackCamera = null;
+            hasLastCamPose = false;
             if (!reading) Release();
         }
 
@@ -65,7 +83,6 @@ namespace BlenderUnityLive.Editor
 
             double now = EditorApplication.timeSinceStartup;
             if (now < nextFrame) return;
-            nextFrame = now + FrameInterval;
             try
             {
                 if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null)
@@ -81,17 +98,25 @@ namespace BlenderUnityLive.Editor
                     nextFrame = now + 1;
                     return;
                 }
-                int height = Mathf.Clamp(Mathf.RoundToInt(width / Mathf.Max(.1f, aspect)), 128, 960);
+                TrackCameraMotion(camera);
+                nextFrame = now + (now < activeUntil ? 1.0 / targetFps : IdleInterval);
+                int height = Mathf.Clamp(Mathf.RoundToInt(width / Mathf.Max(.1f, aspect)), 128, 1080);
                 PrepareTarget(width, height);
                 Render(camera, target);
+                RenderTexture source = target;
+                if (resolvedTarget != null)
+                {
+                    Graphics.Blit(target, resolvedTarget);
+                    source = resolvedTarget;
+                }
                 if (preferAsync)
                 {
                     int ticket = generation;
-                    int frameWidth = target.width, frameHeight = target.height;
+                    int frameWidth = source.width, frameHeight = source.height;
                     reading = true;
                     try
                     {
-                        AsyncGPUReadback.Request(target, 0, TextureFormat.RGBA32, request =>
+                        AsyncGPUReadback.Request(source, 0, TextureFormat.RGBA32, request =>
                         {
                             reading = false;
                             if (ticket != generation || !enabled)
@@ -103,7 +128,7 @@ namespace BlenderUnityLive.Editor
                             {
                                 preferAsync = false;
                                 Status(transport, session, "Lecture asynchrone indisponible. Aperçu ralenti.");
-                                try { ReadOnMainThread(session); }
+                                try { ReadOnMainThread(session, source); }
                                 catch (Exception ex) { Status(transport, session, "Aperçu Unity : " + ex.Message); }
                                 return;
                             }
@@ -113,12 +138,33 @@ namespace BlenderUnityLive.Editor
                     catch { reading = false; throw; }
                     EditorApplication.QueuePlayerLoopUpdate();
                 }
-                else ReadOnMainThread(session);
+                else ReadOnMainThread(session, source);
             }
             catch (Exception ex)
             {
                 Status(transport, session, "Aperçu Unity : " + ex.Message);
                 nextFrame = now + 2;
+            }
+        }
+
+        static void TrackCameraMotion(Camera camera)
+        {
+            Vector3 pos = camera.transform.position;
+            Quaternion rot = camera.transform.rotation;
+            if (!hasLastCamPose ||
+                (pos - lastCamPos).sqrMagnitude > 1e-6f ||
+                Quaternion.Angle(rot, lastCamRot) > 0.05f ||
+                Mathf.Abs(camera.fieldOfView - lastCamFov) > 0.05f ||
+                camera.orthographic != lastCamOrtho ||
+                Mathf.Abs(camera.orthographicSize - lastCamOrthoSize) > 1e-4f)
+            {
+                lastCamPos = pos;
+                lastCamRot = rot;
+                lastCamFov = camera.fieldOfView;
+                lastCamOrtho = camera.orthographic;
+                lastCamOrthoSize = camera.orthographicSize;
+                hasLastCamPose = true;
+                NotifyActivity();
             }
         }
 
@@ -185,12 +231,31 @@ namespace BlenderUnityLive.Editor
         {
             if (target != null && target.width == w && target.height == h) return;
             ReleaseTargets();
-            target = new RenderTexture(w, h, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB)
+            var desc = new RenderTextureDescriptor(w, h, RenderTextureFormat.ARGB32, 24)
             {
-                name = "Blender Unity Live Preview", hideFlags = HideFlags.HideAndDontSave,
-                antiAliasing = 1, useMipMap = false
+                sRGB = true,
+                useMipMap = false,
+                autoGenerateMips = false,
+                msaaSamples = 4
+            };
+            desc.msaaSamples = Math.Max(1, Math.Min(4, SystemInfo.GetRenderTextureSupportedMSAASampleCount(desc)));
+            target = new RenderTexture(desc)
+            {
+                name = "Blender Unity Live Preview",
+                hideFlags = HideFlags.HideAndDontSave
             };
             if (!target.Create()) throw new InvalidOperationException("Création de la texture impossible.");
+            if (target.antiAliasing > 1)
+            {
+                resolvedTarget = new RenderTexture(w, h, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB)
+                {
+                    name = "Blender Unity Live Preview Resolved",
+                    hideFlags = HideFlags.HideAndDontSave,
+                    antiAliasing = 1,
+                    useMipMap = false
+                };
+                if (!resolvedTarget.Create()) throw new InvalidOperationException("Création de la texture résolue impossible.");
+            }
         }
 
         static void Render(Camera camera, RenderTexture destination)
@@ -213,18 +278,21 @@ namespace BlenderUnityLive.Editor
             finally { camera.targetTexture = previous; }
         }
 
-        static void ReadOnMainThread(string session)
+        static void ReadOnMainThread(string session, RenderTexture source)
         {
             nextFrame = EditorApplication.timeSinceStartup + .5;
-            if (cpuTexture == null)
-                cpuTexture = new Texture2D(target.width, target.height, TextureFormat.RGBA32, false, true)
+            if (cpuTexture == null || cpuTexture.width != source.width || cpuTexture.height != source.height)
+            {
+                if (cpuTexture != null) Object.DestroyImmediate(cpuTexture);
+                cpuTexture = new Texture2D(source.width, source.height, TextureFormat.RGBA32, false, true)
                     { hideFlags = HideFlags.HideAndDontSave };
+            }
             var previous = RenderTexture.active;
             try
             {
-                RenderTexture.active = target;
-                cpuTexture.ReadPixels(new Rect(0, 0, target.width, target.height), 0, 0, false);
-                StartEncoding(session, target.width, target.height, cpuTexture.GetRawTextureData<byte>().ToArray());
+                RenderTexture.active = source;
+                cpuTexture.ReadPixels(new Rect(0, 0, source.width, source.height), 0, 0, false);
+                StartEncoding(session, source.width, source.height, cpuTexture.GetRawTextureData<byte>().ToArray());
             }
             finally { RenderTexture.active = previous; }
         }
@@ -232,17 +300,45 @@ namespace BlenderUnityLive.Editor
         static void StartEncoding(string session, int w, int h, byte[] rgba)
         {
             lastStatus = null;
+            int quality = jpegQuality;
             encoding = Task.Run(() =>
             {
+                FlipVerticalInPlace(rgba, w, h);
+                byte[] jpg = ImageConversion.EncodeArrayToJPG(rgba, GraphicsFormat.R8G8B8A8_UNorm, (uint)w, (uint)h, 0, quality);
+                if (jpg != null && jpg.Length > 0)
+                {
+                    return LiveLinkJson.Serialize(new SyncMessage
+                    {
+                        type = "preview", session = session, previewFormat = "jpg",
+                        previewWidth = w, previewHeight = h,
+                        frame = Convert.ToBase64String(jpg)
+                    });
+                }
+                FlipVerticalInPlace(rgba, w, h);
                 using var bytes = new MemoryStream();
                 using (var deflate = new DeflateStream(bytes, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true))
                     deflate.Write(rgba, 0, rgba.Length);
                 return LiveLinkJson.Serialize(new SyncMessage
                 {
-                    type = "preview", session = session, previewWidth = w, previewHeight = h,
+                    type = "preview", session = session, previewFormat = "deflate",
+                    previewWidth = w, previewHeight = h,
                     frame = Convert.ToBase64String(bytes.GetBuffer(), 0, checked((int)bytes.Length))
                 });
             });
+        }
+
+        static void FlipVerticalInPlace(byte[] rgba, int width, int height)
+        {
+            int rowBytes = width * 4;
+            var row = new byte[rowBytes];
+            for (int y = 0; y < height / 2; y++)
+            {
+                int topOffset = y * rowBytes;
+                int bottomOffset = (height - 1 - y) * rowBytes;
+                Buffer.BlockCopy(rgba, topOffset, row, 0, rowBytes);
+                Buffer.BlockCopy(rgba, bottomOffset, rgba, topOffset, rowBytes);
+                Buffer.BlockCopy(row, 0, rgba, bottomOffset, rowBytes);
+            }
         }
 
         static void Status(LocalTransport transport, string session, string text)
@@ -254,6 +350,7 @@ namespace BlenderUnityLive.Editor
 
         static void ReleaseTargets()
         {
+            if (resolvedTarget != null) { resolvedTarget.Release(); Object.DestroyImmediate(resolvedTarget); resolvedTarget = null; }
             if (target != null) { target.Release(); Object.DestroyImmediate(target); target = null; }
             if (cpuTexture != null) { Object.DestroyImmediate(cpuTexture); cpuTexture = null; }
         }

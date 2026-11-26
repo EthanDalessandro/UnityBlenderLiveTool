@@ -14,8 +14,11 @@ namespace BlenderUnityLive.Editor
         public string phase;
         public int meshTotal;
         public bool previewEnabled;
+        public string previewFormat;
         public int previewWidth;
         public int previewHeight;
+        public int previewFps;
+        public int previewQuality;
         public string frame;
         public string sceneId;
         public string sceneName;
@@ -93,9 +96,7 @@ namespace BlenderUnityLive.Editor
     public sealed class RecordState
     {
         public ObjectRecord Record;
-        public string Metadata;
         public string Geometry;
-        public string Materials;
 
         internal bool HasSameMetadata(RecordState other)
         {

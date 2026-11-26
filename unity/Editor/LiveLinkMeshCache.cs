@@ -64,10 +64,6 @@ namespace BlenderUnityLive.Editor
             vertices = Array.Empty<float>(), normals = Array.Empty<float>(), uv = Array.Empty<float>(), submeshes = Array.Empty<SubmeshRecord>()
         };
 
-        public static long TotalMeshReads { get; private set; }
-        public static long TotalMeshExports { get; private set; }
-        public static int EntryCount => Entries.Count;
-
         static LiveLinkMeshCache()
         {
             EditorApplication.update += Update;
@@ -86,11 +82,6 @@ namespace BlenderUnityLive.Editor
                 entry.Error = null;
                 entry.NextVerify = 0;
             }
-        }
-
-        public static void InvalidateAll()
-        {
-            foreach (Entry entry in Ring) { entry.Immediate = true; entry.Scheduled = false; entry.Error = null; entry.NextVerify = 0; }
         }
 
         internal static void SuppressContainerImport(string assetPath)
@@ -216,7 +207,6 @@ namespace BlenderUnityLive.Editor
             entry.LastUse = EditorApplication.timeSinceStartup;
             entry.Error = null;
             Stamp(entry);
-            TotalMeshExports++;
         }
 
         // Compare the live mesh, not a previous message. Unity scripts can edit
@@ -304,7 +294,6 @@ namespace BlenderUnityLive.Editor
             if (!mesh.isReadable) throw new InvalidOperationException("Maillage illisible : " + mesh.name + ". Activer Read/Write.");
             vertices.Clear(); normals.Clear(); uv.Clear();
             mesh.GetVertices(vertices); mesh.GetNormals(normals); mesh.GetUVs(0, uv);
-            TotalMeshReads++;
             MeshRecord previous = entry.Record;
             bool verticesChanged = previous == null || !Equal(previous.vertices, vertices);
             bool normalsChanged = previous == null || !Equal(previous.normals, normals);
@@ -334,7 +323,6 @@ namespace BlenderUnityLive.Editor
                     submeshes = subs ?? previous.submeshes
                 };
                 entry.Signature = Fingerprint(entry.Record);
-                TotalMeshExports++;
             }
             entry.Error = null;
             Stamp(entry);

@@ -17,17 +17,14 @@ namespace BlenderUnityLive.Editor
             {
                 EditorGUILayout.HelpBox("Ce prefab est lié en direct à Blender Unity Live. Enregistrer le prefab (Ctrl+S) pour propager aux instances.", MessageType.Info);
                 if (GUILayout.Button("Ouvrir Blender Unity Live")) LiveLinkWindow.Open();
-                using (new EditorGUI.DisabledScope(EditorApplication.isPlayingOrWillChangePlaymode || EditorApplication.isCompiling ||
-                    LiveLinkService.IsImporting || LiveLinkService.IsStreaming))
+                using (new EditorGUI.DisabledScope(LiveLinkService.IsBusy))
                 {
-                    if (GUILayout.Button("Délier ce Prefab") &&
-                        EditorUtility.DisplayDialog("Délier ce Prefab", "Les marqueurs Blender Unity Live seront retirés de ce prefab. Les maillages, matériaux et le GUID du prefab restent intacts.", "Délier", "Annuler"))
+                    if (GUILayout.Button("Délier ce Prefab"))
                     {
                         try
                         {
                             error = null;
-                            LiveLinkService.UnlinkCurrentPrefab();
-                            GUIUtility.ExitGUI();
+                            if (LiveLinkService.ConfirmAndUnlinkCurrentPrefab()) GUIUtility.ExitGUI();
                         }
                         catch (Exception ex)
                         {

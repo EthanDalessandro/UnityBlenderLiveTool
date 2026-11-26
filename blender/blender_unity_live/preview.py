@@ -6,25 +6,36 @@ from array import array
 import bpy
 
 PREVIEW_IMAGE_NAME = "Unity Camera Preview"
-MAX_PREVIEW_WIDTH = 1280
-MAX_PREVIEW_HEIGHT = 960
-MAX_PREVIEW_ENCODED = 6 * 1024 * 1024
+PREVIEW_STREAM_IMAGE_NAME = ".BUL_PreviewFrame"
+MAX_PREVIEW_WIDTH = 1920
+MAX_PREVIEW_HEIGHT = 1080
+MAX_PREVIEW_ENCODED = 8 * 1024 * 1024
+OVERLAY_HEADER_HEIGHT = 22
+OVERLAY_HANDLE_SIZE = 14
+OVERLAY_MIN_WIDTH = 120
+OVERLAY_MARGIN = 8
 
 
 def decode_frame(message):
     width = message.get("previewWidth")
     height = message.get("previewHeight")
     encoded = message.get("frame")
+    fmt = message.get("previewFormat") or "deflate"
     if (type(width) is not int or type(height) is not int or not 256 <= width <= MAX_PREVIEW_WIDTH
-            or not 128 <= height <= MAX_PREVIEW_HEIGHT or not isinstance(encoded, str) or len(encoded) > MAX_PREVIEW_ENCODED):
+            or not 128 <= height <= MAX_PREVIEW_HEIGHT or not isinstance(encoded, str)
+            or len(encoded) > MAX_PREVIEW_ENCODED or fmt not in {"jpg", "deflate"}):
         raise ValueError("Image Unity invalide")
+    raw = base64.b64decode(encoded, validate=True)
+    if fmt == "jpg":
+        if len(raw) < 4 or raw[:2] != b"\xff\xd8":
+            raise ValueError("Image JPEG Unity invalide")
+        return "jpg", width, height, raw
     size = width * height * 4
-    compressed = base64.b64decode(encoded, validate=True)
     decoder = zlib.decompressobj(-zlib.MAX_WBITS)
-    rgba = decoder.decompress(compressed, size + 1)
+    rgba = decoder.decompress(raw, size + 1)
     if len(rgba) != size or not decoder.eof or decoder.unused_data:
         raise ValueError("Image Unity incomplète")
-    return width, height, rgba
+    return "rgba", width, height, rgba
 
 
 def ensure_preview_image():
@@ -33,6 +44,12 @@ def ensure_preview_image():
         image = bpy.data.images.new(PREVIEW_IMAGE_NAME, width=2, height=2, alpha=False)
     image.use_fake_user = False
     return image
+
+
+def cleanup_stream_image():
+    image = bpy.data.images.get(PREVIEW_STREAM_IMAGE_NAME)
+    if image is not None:
+        bpy.data.images.remove(image)
 
 
 def is_preview_area(area):
@@ -91,6 +108,7 @@ class CameraPreview:
         self.texture = None
         self.size = (0, 0)
         self.status = ""
+        self.active_handle = None
 
     def ensure_editor_handler(self):
         if self.image_handle is None and not bpy.app.background:
@@ -111,6 +129,8 @@ class CameraPreview:
         self.pending = self.texture = self.scene_uid = None
         self.size = (0, 0)
         self.status = ""
+        self.active_handle = None
+        cleanup_stream_image()
         if self.view3d_handle is not None:
             bpy.types.SpaceView3D.draw_handler_remove(self.view3d_handle, "WINDOW")
             self.view3d_handle = None
@@ -131,14 +151,41 @@ class CameraPreview:
         if self.pending is None:
             return
         import gpu
-        width, height, rgba = self.pending
+        fmt, width, height, payload = self.pending
         self.pending = None
+        if fmt == "jpg":
+            try:
+                image = bpy.data.images.get(PREVIEW_STREAM_IMAGE_NAME)
+                if image is None:
+                    image = bpy.data.images.new(PREVIEW_STREAM_IMAGE_NAME, width=2, height=2, alpha=False)
+                image.use_fake_user = False
+                image.pack(data=payload, data_len=len(payload))
+                image.source = "FILE"
+                try:
+                    image.colorspace_settings.name = "Non-Color"
+                except (TypeError, ValueError):
+                    pass
+                image.reload()
+                self.texture = gpu.texture.from_image(image)
+                self.size = width, height
+            except (ValueError, TypeError, RuntimeError) as error:
+                self.status = "Affichage Unity : " + str(error)
+            return
+
+        try:
+            buffer = gpu.types.Buffer("UBYTE", len(payload), payload)
+            self.texture = gpu.types.GPUTexture((width, height), format="RGBA8", data=buffer)
+            self.size = width, height
+            return
+        except (ValueError, TypeError):
+            pass
+
         try:
             import numpy as np
-            pixels = np.frombuffer(rgba, dtype=np.uint8).astype(np.float32)
+            pixels = np.frombuffer(payload, dtype=np.uint8).astype(np.float32)
             pixels *= 1 / 255
         except ImportError:
-            pixels = array("f", (value / 255 for value in rgba))
+            pixels = array("f", (value / 255 for value in payload))
         try:
             buffer = gpu.types.Buffer("FLOAT", len(pixels), pixels)
             self.texture = gpu.types.GPUTexture((width, height), format="RGBA8", data=buffer)
@@ -155,6 +202,61 @@ class CameraPreview:
         blf.position(0, x, y, 0)
         blf.draw(0, text)
 
+    def overlay_rect(self, scene, region):
+        if self.texture is None or region is None:
+            return None
+        tex_w, tex_h = self.size
+        if tex_w <= 0 or tex_h <= 0:
+            return None
+        settings = scene.bul_settings
+        max_w = min(
+            region.width - OVERLAY_MARGIN * 2,
+            (region.height - OVERLAY_MARGIN * 2 - OVERLAY_HEADER_HEIGHT) * tex_w / tex_h,
+        )
+        if max_w < 96:
+            return None
+        draw_w = min(int(round(max_w)), max(OVERLAY_MIN_WIDTH, settings.preview_overlay_width))
+        draw_h = max(1, int(round(draw_w * tex_h / tex_w)))
+        max_x = max(OVERLAY_MARGIN, region.width - draw_w - OVERLAY_MARGIN)
+        max_y = max(OVERLAY_MARGIN, region.height - draw_h - OVERLAY_HEADER_HEIGHT - OVERLAY_MARGIN)
+        x = max(OVERLAY_MARGIN, min(settings.preview_overlay_x, max_x))
+        y = max(OVERLAY_MARGIN, min(settings.preview_overlay_y, max_y))
+        return x, y, draw_w, draw_h
+
+    def hit_test_overlay(self, scene, region, mx, my):
+        if (scene is None or scene.session_uid != self.scene_uid or not scene.bul_settings.unity_preview
+                or scene.bul_settings.preview_mode != "VIEWPORT" or self.texture is None):
+            return None
+        rect = self.overlay_rect(scene, region)
+        if rect is None:
+            return None
+        x, y, w, h = rect
+        right = x + w
+        top = y + h + OVERLAY_HEADER_HEIGHT
+        hs = OVERLAY_HANDLE_SIZE
+        pad = 4
+        if x - pad <= mx <= x + hs and y - pad <= my <= y + hs:
+            return "BL"
+        if right - hs <= mx <= right + pad and y - pad <= my <= y + hs:
+            return "BR"
+        if x - pad <= mx <= x + hs and top - hs <= my <= top + pad:
+            return "TL"
+        if right - hs <= mx <= right + pad and top - hs <= my <= top + pad:
+            return "TR"
+        if x <= mx <= right and y + h <= my <= top:
+            return "MOVE"
+        return None
+
+    def _draw_quad(self, shader, batch_for_shader, x0, y0, x1, y1, color):
+        batch = batch_for_shader(
+            shader,
+            "TRI_FAN",
+            {"pos": ((x0, y0), (x1, y0), (x1, y1), (x0, y1))},
+        )
+        shader.bind()
+        shader.uniform_float("color", color)
+        batch.draw(shader)
+
     def draw_viewport(self):
         scene = getattr(bpy.context, "scene", None)
         if (scene is None or scene.session_uid != self.scene_uid or not scene.bul_settings.unity_preview
@@ -162,26 +264,53 @@ class CameraPreview:
             return
         import blf
         import gpu
+        from gpu_extras.batch import batch_for_shader
         from gpu_extras.presets import draw_texture_2d
 
         self._upload_pending()
         region = bpy.context.region
-        if self.texture is None or region is None:
+        rect = self.overlay_rect(scene, region)
+        if rect is None:
             return
-        width, height = self.size
-        display_width = min(width, max(1, region.width - 32), max(1, (region.height - 56) * width // height))
-        if display_width < 96:
-            return
-        display_height = display_width * height // width
+        x, y, w, h = rect
+        top = y + h + OVERLAY_HEADER_HEIGHT
+        shader = gpu.shader.from_builtin("UNIFORM_COLOR")
+
         blend = gpu.state.blend_get()
         try:
+            gpu.state.blend_set("ALPHA")
+            header_color = (0.16, 0.24, 0.34, 0.92) if self.active_handle == "MOVE" else (0.09, 0.09, 0.09, 0.85)
+            self._draw_quad(shader, batch_for_shader, x, y + h, x + w, top, header_color)
+
             gpu.state.blend_set("NONE")
-            draw_texture_2d(self.texture, (16, 24), display_width, display_height)
+            draw_texture_2d(self.texture, (x, y), w, h)
+
+            gpu.state.blend_set("ALPHA")
+            border_batch = batch_for_shader(
+                shader,
+                "LINE_LOOP",
+                {"pos": ((x, y), (x + w, y), (x + w, top), (x, top))},
+            )
+            shader.bind()
+            shader.uniform_float("color", (0.7, 0.7, 0.7, 0.45))
+            border_batch.draw(shader)
+
+            handle_size = 8
+            corners = (
+                ("BL", x, y),
+                ("BR", x + w - handle_size, y),
+                ("TL", x, top - handle_size),
+                ("TR", x + w - handle_size, top - handle_size),
+            )
+            for name, hx, hy in corners:
+                color = (0.35, 0.72, 1.0, 1.0) if self.active_handle == name else (0.9, 0.9, 0.9, 0.75)
+                self._draw_quad(shader, batch_for_shader, hx, hy, hx + handle_size, hy + handle_size, color)
         finally:
             gpu.state.blend_set(blend)
-        blf.color(0, 1, 1, 1, 1)
-        blf.size(0, 13)
-        blf.position(0, 16, 29 + display_height, 0)
+
+        blf.color(0, 0.92, 0.92, 0.92, 1)
+        blf.size(0, 11)
+        blf.position(0, x + 8, y + h + 6, 0)
         blf.draw(0, "APERÇU · CAMÉRA UNITY")
 
     def draw_editor(self):
@@ -199,14 +328,7 @@ class CameraPreview:
         from gpu_extras.presets import draw_texture_2d
 
         shader = gpu.shader.from_builtin("UNIFORM_COLOR")
-        batch = batch_for_shader(
-            shader,
-            "TRI_FAN",
-            {"pos": ((0, 0), (region.width, 0), (region.width, region.height), (0, region.height))},
-        )
-        shader.bind()
-        shader.uniform_float("color", (0.11, 0.11, 0.11, 1.0))
-        batch.draw(shader)
+        self._draw_quad(shader, batch_for_shader, 0, 0, region.width, region.height, (0.11, 0.11, 0.11, 1.0))
 
         scene = getattr(bpy.context, "scene", None)
         if scene is None or not scene.bul_settings.unity_preview:

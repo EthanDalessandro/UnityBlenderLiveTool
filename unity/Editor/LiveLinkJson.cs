@@ -66,8 +66,11 @@ namespace BlenderUnityLive.Editor
             if (message.phase != null) { b.Append(",\"phase\":"); String(b, message.phase); }
             if (message.meshTotal != 0) b.Append(",\"meshTotal\":").Append(message.meshTotal);
             if (message.type == "preview_request") b.Append(",\"previewEnabled\":").Append(message.previewEnabled ? "true" : "false");
+            if (message.previewFormat != null) { b.Append(",\"previewFormat\":"); String(b, message.previewFormat); }
             if (message.previewWidth != 0) b.Append(",\"previewWidth\":").Append(message.previewWidth);
             if (message.previewHeight != 0) b.Append(",\"previewHeight\":").Append(message.previewHeight);
+            if (message.previewFps != 0) b.Append(",\"previewFps\":").Append(message.previewFps);
+            if (message.previewQuality != 0) b.Append(",\"previewQuality\":").Append(message.previewQuality);
             if (message.frame != null) { b.Append(",\"frame\":"); String(b, message.frame); }
             if (message.sceneId != null) { b.Append(",\"sceneId\":"); String(b, message.sceneId); }
             if (message.sceneName != null) { b.Append(",\"sceneName\":"); String(b, message.sceneName); }
@@ -89,10 +92,6 @@ namespace BlenderUnityLive.Editor
             return b.Append('}').ToString();
         }
 
-        public static string RecordJson(ObjectRecord record) { var b = new StringBuilder(); Record(b, record); return b.ToString(); }
-        public static string MeshJson(MeshRecord mesh) { var b = new StringBuilder(); Mesh(b, mesh); return b.ToString(); }
-        public static string MaterialsJson(MaterialRecord[] materials) { var b = new StringBuilder(); Materials(b, materials); return b.ToString(); }
-
         static void Record(StringBuilder b, ObjectRecord r)
         {
             b.Append("{\"id\":"); String(b, r.id); b.Append(",\"name\":"); String(b, r.name);
@@ -112,7 +111,7 @@ namespace BlenderUnityLive.Editor
             if (r.materials != null) { b.Append(",\"materials\":"); Materials(b, r.materials); }
             if (r.light != null)
             {
-                b.Append(" ,\"light\":{\"type\":"); String(b, r.light.type); b.Append(",\"color\":"); Floats(b, r.light.color);
+                b.Append(",\"light\":{\"type\":"); String(b, r.light.type); b.Append(",\"color\":"); Floats(b, r.light.color);
                 b.Append(",\"energy\":"); Number(b, r.light.energy); b.Append(",\"range\":"); Number(b, r.light.range);
                 b.Append(",\"spotAngle\":"); Number(b, r.light.spotAngle); b.Append('}');
             }
