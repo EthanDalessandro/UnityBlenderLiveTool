@@ -85,7 +85,10 @@ namespace BlenderUnityLive.Editor
                 EditorGUILayout.LabelField("État", state);
                 if (!string.IsNullOrEmpty(LiveLinkService.PeerName)) EditorGUILayout.LabelField("Scène Blender", LiveLinkService.PeerName);
                 LiveLinkPreview.SelectedCamera = (Camera)EditorGUILayout.ObjectField(
-                    "Caméra d’aperçu", LiveLinkPreview.SelectedCamera, typeof(Camera), true);
+                    new GUIContent(
+                        LiveLinkPreview.SelectedCamera == null ? "Caméra d’aperçu (vue Scene)" : "Caméra d’aperçu (verrouillée)",
+                        "Vide : suit la vue Scene Unity (y compris en Mode Prefab). Renseignée : verrouille l’aperçu sur cette caméra."),
+                    LiveLinkPreview.SelectedCamera, typeof(Camera), true);
                 if (LiveLinkService.IsImporting)
                 {
                     int total = LiveLinkService.ImportTotal;

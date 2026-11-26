@@ -3,6 +3,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Threading.Tasks;
 using UnityEditor;
+using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.SceneManagement;
@@ -18,6 +19,7 @@ namespace BlenderUnityLive.Editor
         static int width = 512;
         static double nextFrame;
         static Camera fallbackCamera;
+        static Camera sceneViewMirror;
         static RenderTexture target;
         static Texture2D cpuTexture;
         static Task<string> encoding;
@@ -72,14 +74,14 @@ namespace BlenderUnityLive.Editor
                     nextFrame = now + 1;
                     return;
                 }
-                Camera camera = FindCamera();
+                Camera camera = FindCamera(out float aspect);
                 if (camera == null)
                 {
-                    Status(transport, session, "Ajouter ou choisir une caméra dans Unity.");
+                    Status(transport, session, "Ouvrir une vue Scene ou choisir une caméra dans Unity.");
                     nextFrame = now + 1;
                     return;
                 }
-                int height = Mathf.Clamp(Mathf.RoundToInt(width / Mathf.Max(.1f, camera.aspect)), 128, 960);
+                int height = Mathf.Clamp(Mathf.RoundToInt(width / Mathf.Max(.1f, aspect)), 128, 960);
                 PrepareTarget(width, height);
                 Render(camera, target);
                 if (preferAsync)
@@ -120,25 +122,69 @@ namespace BlenderUnityLive.Editor
             }
         }
 
-        static Camera FindCamera()
+        static Camera FindCamera(out float aspect)
         {
-            var scene = SceneManager.GetActiveScene();
-            if (SelectedCamera != null && SelectedCamera.gameObject.scene == scene)
+            if (SelectedCamera != null && SelectedCamera.gameObject.scene.isLoaded)
+            {
+                aspect = SelectedCamera.aspect;
                 return SelectedCamera;
+            }
+
+            SceneView view = SceneView.lastActiveSceneView;
+            if (view == null && SceneView.sceneViews.Count > 0)
+                view = SceneView.sceneViews[0] as SceneView;
+            if (view != null && view.camera != null)
+            {
+                aspect = view.camera.aspect > .1f ? view.camera.aspect : view.position.width / Mathf.Max(1f, view.position.height);
+                return SyncSceneViewMirror(view.camera);
+            }
+
+            var scene = SceneManager.GetActiveScene();
             Camera main = Camera.main;
-            if (main != null && main.gameObject.scene == scene) return main;
+            if (main != null && main.gameObject.scene == scene)
+            {
+                aspect = main.aspect;
+                return main;
+            }
             if (fallbackCamera != null && fallbackCamera.isActiveAndEnabled && fallbackCamera.gameObject.scene == scene)
+            {
+                aspect = fallbackCamera.aspect;
                 return fallbackCamera;
+            }
             foreach (var camera in Object.FindObjectsByType<Camera>(FindObjectsSortMode.None))
                 if (camera.isActiveAndEnabled && camera.gameObject.scene == scene)
+                {
+                    aspect = camera.aspect;
                     return fallbackCamera = camera;
+                }
+            aspect = 16f / 9f;
             return null;
+        }
+
+        static Camera SyncSceneViewMirror(Camera sceneCam)
+        {
+            if (sceneViewMirror == null)
+            {
+                var go = new GameObject("Blender Unity Live SceneView Preview") { hideFlags = HideFlags.HideAndDontSave };
+                sceneViewMirror = go.AddComponent<Camera>();
+                sceneViewMirror.enabled = false;
+            }
+            sceneViewMirror.CopyFrom(sceneCam);
+            sceneViewMirror.enabled = false;
+            sceneViewMirror.cameraType = CameraType.Game;
+            sceneViewMirror.targetTexture = null;
+            sceneViewMirror.rect = new Rect(0, 0, 1, 1);
+            sceneViewMirror.ResetAspect();
+            sceneViewMirror.transform.SetPositionAndRotation(sceneCam.transform.position, sceneCam.transform.rotation);
+            PrefabStage stage = PrefabStageUtility.GetCurrentPrefabStage();
+            sceneViewMirror.scene = sceneCam.scene.IsValid() ? sceneCam.scene : (stage != null ? stage.scene : default);
+            return sceneViewMirror;
         }
 
         static void PrepareTarget(int w, int h)
         {
             if (target != null && target.width == w && target.height == h) return;
-            Release();
+            ReleaseTargets();
             target = new RenderTexture(w, h, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB)
             {
                 name = "Blender Unity Live Preview", hideFlags = HideFlags.HideAndDontSave,
@@ -206,10 +252,16 @@ namespace BlenderUnityLive.Editor
             transport.SendPreview(LiveLinkJson.Serialize(new SyncMessage { type = "preview_status", session = session, status = text }));
         }
 
-        static void Release()
+        static void ReleaseTargets()
         {
             if (target != null) { target.Release(); Object.DestroyImmediate(target); target = null; }
             if (cpuTexture != null) { Object.DestroyImmediate(cpuTexture); cpuTexture = null; }
+        }
+
+        static void Release()
+        {
+            ReleaseTargets();
+            if (sceneViewMirror != null) { Object.DestroyImmediate(sceneViewMirror.gameObject); sceneViewMirror = null; }
         }
     }
 }
