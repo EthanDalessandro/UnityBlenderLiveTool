@@ -1,0 +1,5 @@
+{
+  "name": "BlenderUnityLive.Runtime",
+  "rootNamespace": "BlenderUnityLive",
+  "autoReferenced": true
+}

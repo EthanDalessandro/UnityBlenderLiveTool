@@ -1,0 +1,9 @@
+{
+  "name": "com.blenderunity.live",
+  "version": "0.1.6",
+  "displayName": "Blender Unity Live",
+  "description": "Synchronisation locale bidirectionnelle de scènes Blender 5.0+ et Unity 6.",
+  "unity": "6000.0",
+  "author": { "name": "Blender Unity Live" },
+  "keywords": ["blender", "editor", "live", "scene"]
+}

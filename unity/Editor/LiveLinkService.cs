@@ -1,0 +1,638 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+
+namespace BlenderUnityLive.Editor
+{
+    [InitializeOnLoad]
+    public static class LiveLinkService
+    {
+        const string ResumeKey = "BlenderUnityLive.Resume";
+        const string HistoryKey = "BlenderUnityLive.SessionHistory";
+        const int HistoryLimit = 8 * 1024 * 1024;
+        static LocalTransport transport;
+        static LiveLinkCodec.ApplyWork import;
+        static LiveLinkCodec.ProgressiveState streaming;
+        static SyncMessage importingMessage;
+        static Dictionary<string, RecordState> baseline = new Dictionary<string, RecordState>();
+        static string session = Guid.NewGuid().ToString("N");
+        static string remoteSession;
+        static bool hello;
+        static bool hasHistory;
+        static int received;
+        static int sequence;
+        static string pending;
+        static SyncMessage pendingMessage;
+        static string currentSourceScene;
+        static string rejectedScene;
+        static string confirmedScene;
+        static double nextListen;
+        static double nextTick;
+        static double nextSave;
+        static double connectedAt;
+        static bool wantsRunning;
+        static int port = 9876;
+        static float interval = .1f;
+
+        [Serializable]
+        sealed class ReloadHistory
+        {
+            public string linkId, source, remote, session, summary, pending, rejected, error;
+            public string[] geometry;
+            public int sequence, received;
+        }
+
+        public static LiveLinkRoot Root { get; private set; }
+        public static bool IsRunning => transport != null;
+        public static bool IsConnected => transport != null && transport.Connected;
+        public static bool HasSnapshot { get; private set; }
+        public static string LastError { get; private set; }
+        public static int LinkedCount => baseline.Count;
+        public static bool IsImporting => import != null;
+        public static bool IsStreaming => streaming != null;
+        public static int MeshesImported => streaming?.Applied.Count ?? 0;
+        public static int MeshTotal => streaming?.Total ?? 0;
+        public static bool IsSending => pending != null;
+        public static int ImportedCount => import?.Applied ?? 0;
+        public static int ImportTotal => import?.Total ?? 0;
+        public static int Port => port;
+        public static float Interval => interval;
+        public static string PeerName { get; private set; }
+        public static bool CanReplaceLink => rejectedScene != null;
+
+        static LiveLinkService()
+        {
+            wantsRunning = SessionState.GetBool(ResumeKey, true);
+            port = SessionState.GetInt(ResumeKey + ".Port", 9876);
+            interval = SessionState.GetFloat(ResumeKey + ".Interval", .1f);
+            EditorApplication.update += Tick;
+            EditorApplication.quitting += Stop;
+            AssemblyReloadEvents.beforeAssemblyReload += BeforeReload;
+            EditorApplication.playModeStateChanged += PlayModeChanged;
+            EditorSceneManager.activeSceneChangedInEditMode += ActiveSceneChanged;
+            EditorApplication.delayCall += () =>
+            {
+                if (transport == null && wantsRunning && !EditorApplication.isPlayingOrWillChangePlaymode) Listen();
+            };
+        }
+
+        public static LiveLinkRoot GetOrCreateRoot()
+        {
+            Scene scene = SceneManager.GetActiveScene();
+            if (!scene.IsValid() || !scene.isLoaded) throw new InvalidOperationException("Ouvrir une scène Unity avant de démarrer.");
+            var roots = scene.GetRootGameObjects().SelectMany(go => go.GetComponentsInChildren<LiveLinkRoot>(true)).ToArray();
+            if (roots.Length > 1) throw new InvalidOperationException("Plusieurs racines liées dans cette scène : conserver une seule racine LiveLinkRoot.");
+            if (roots.Length == 1)
+            {
+                Root = roots[0];
+                if (!Guid.TryParse(Root.linkId, out _))
+                {
+                    Root.linkId = Guid.NewGuid().ToString("N");
+                    EditorUtility.SetDirty(Root);
+                    EditorSceneManager.MarkSceneDirty(scene);
+                }
+                return Root;
+            }
+            var rootObject = new GameObject("Blender Unity Live");
+            SceneManager.MoveGameObjectToScene(rootObject, scene);
+            Root = rootObject.AddComponent<LiveLinkRoot>();
+            Root.linkId = Guid.NewGuid().ToString("N");
+            EditorSceneManager.MarkSceneDirty(scene);
+            return Root;
+        }
+
+        static void ValidateRoot()
+        {
+            if (Root == null || Root.gameObject.scene != SceneManager.GetActiveScene()) throw new InvalidOperationException("La scène liée n'est plus active.");
+            Transform t = Root.transform;
+            if (t.parent != null || t.localPosition.sqrMagnitude > 1e-10f || Quaternion.Angle(t.localRotation, Quaternion.identity) > .001f || (t.localScale - Vector3.one).sqrMagnitude > 1e-10f)
+                throw new InvalidOperationException("La racine liée doit rester à la racine de la scène, position 0, rotation 0, échelle 1.");
+        }
+
+        public static void Start(int requestedPort = 9876, float requestedInterval = .1f)
+        {
+            if (requestedPort < 1024 || requestedPort > 65535) throw new ArgumentOutOfRangeException(nameof(requestedPort));
+            if (EditorApplication.isPlayingOrWillChangePlaymode) return;
+            StopTransport();
+            port = requestedPort;
+            interval = Mathf.Clamp(requestedInterval, .05f, 2f);
+            wantsRunning = true;
+            SessionState.SetBool(ResumeKey, true);
+            SessionState.SetInt(ResumeKey + ".Port", port);
+            SessionState.SetFloat(ResumeKey + ".Interval", interval);
+            Listen();
+        }
+
+        static void Listen()
+        {
+            try
+            {
+                var candidate = new LocalTransport();
+                try { candidate.Start(port); }
+                catch { candidate.Dispose(); throw; }
+                transport = candidate;
+                LastError = "";
+                nextTick = 0;
+            }
+            catch (Exception ex) { LastError = "Écoute indisponible : " + ex.Message; nextListen = EditorApplication.timeSinceStartup + 2; }
+        }
+
+        public static void Stop()
+        {
+            wantsRunning = false;
+            SessionState.SetBool(ResumeKey, false);
+            StopTransport();
+        }
+
+        static void StopTransport()
+        {
+            LiveLinkPreview.Stop();
+            EndImport();
+            transport?.Dispose();
+            transport = null;
+            HasSnapshot = false;
+            hello = false;
+            LiveLinkCodec.SaveAssets();
+        }
+
+        static void ResetHistory()
+        {
+            streaming = null;
+            baseline.Clear();
+            LiveLinkMeshCache.Clear();
+            hasHistory = false;
+            remoteSession = null;
+            received = sequence = 0;
+            pending = null;
+            pendingMessage = null;
+        }
+
+        static void BeforeReload()
+        {
+            SessionState.SetBool(ResumeKey, wantsRunning);
+            RememberForReload();
+            StopTransport();
+        }
+
+        static void PlayModeChanged(PlayModeStateChange state)
+        {
+            if (state == PlayModeStateChange.ExitingEditMode)
+            {
+                RememberForReload();
+                StopTransport();
+            }
+            else if (state == PlayModeStateChange.EnteredEditMode && wantsRunning) Listen();
+        }
+
+        static void ActiveSceneChanged(Scene previous, Scene current)
+        {
+            StopTransport();
+            ResetHistory();
+            Root = null;
+            confirmedScene = rejectedScene = PeerName = null;
+            if (wantsRunning && !EditorApplication.isPlayingOrWillChangePlaymode) Listen();
+        }
+
+        public static void ReplaceLinkFromBlender()
+        {
+            if (rejectedScene == null) return;
+            confirmedScene = rejectedScene;
+            transport?.Disconnect();
+        }
+
+        static void RememberForReload()
+        {
+            if (Root == null || !hasHistory) return;
+            SessionState.EraseString(HistoryKey);
+            if (import != null || streaming != null || pending?.Length > HistoryLimit) return;
+            var records = new List<ObjectRecord>(baseline.Count);
+            var geometry = new List<string>(baseline.Count);
+            foreach (var state in baseline.Values)
+            {
+                ObjectRecord record = state.Record;
+                records.Add(new ObjectRecord
+                {
+                    id = record.id, name = record.name, kind = record.kind, parentId = record.parentId, visible = record.visible,
+                    position = record.position, rotation = record.rotation, scale = record.scale, light = record.light,
+                    camera = record.camera, materials = record.materials
+                });
+                geometry.Add(state.Geometry ?? "");
+            }
+            var history = new ReloadHistory
+            {
+                linkId = Root.linkId, source = Root.sourceSceneId, session = session, remote = remoteSession,
+                received = received, sequence = sequence, pending = pending, rejected = rejectedScene, error = LastError,
+                summary = LiveLinkJson.Serialize(new SyncMessage { session = session, objects = records.ToArray() }),
+                geometry = geometry.ToArray()
+            };
+            string json = JsonUtility.ToJson(history);
+            if (json.Length <= HistoryLimit) SessionState.SetString(HistoryKey, json);
+        }
+
+        static void RestoreHistory(SyncMessage message)
+        {
+            if (hasHistory) return;
+            string json = SessionState.GetString(HistoryKey, "");
+            if (json.Length == 0) return;
+            var history = JsonUtility.FromJson<ReloadHistory>(json);
+            if (history == null || history.linkId != Root.linkId || history.source != message.sceneId ||
+                history.remote != message.session || !Guid.TryParse(history.session, out _)) return;
+            var records = LiveLinkJson.Parse(history.summary).objects;
+            if (records == null || history.geometry?.Length != records.Length) return;
+            baseline = new Dictionary<string, RecordState>(records.Length);
+            for (int i = 0; i < records.Length; i++)
+                baseline.Add(records[i].id, new RecordState { Record = records[i], Geometry = history.geometry[i] });
+            session = history.session;
+            remoteSession = history.remote;
+            received = history.received;
+            sequence = history.sequence;
+            pending = string.IsNullOrEmpty(history.pending) ? null : history.pending;
+            pendingMessage = pending == null ? null : LiveLinkJson.Parse(pending);
+            rejectedScene = string.IsNullOrEmpty(history.rejected) ? null : history.rejected;
+            LastError = history.error;
+            hasHistory = true;
+            SessionState.EraseString(HistoryKey);
+        }
+
+        public static void AdoptSelection()
+        {
+            if (!HasSnapshot || !IsConnected || IsImporting) throw new InvalidOperationException("Attendre la fin de l'import Blender avant d'ajouter des objets Unity.");
+            GetOrCreateRoot();
+            ValidateRoot();
+            GameObject[] selected = Selection.gameObjects;
+            var chosen = new HashSet<GameObject>(selected);
+            foreach (GameObject go in selected)
+            {
+                if (go == Root.gameObject || go.transform.IsChildOf(Root.transform) || go.GetComponent<LiveLinkGenerated>() != null) continue;
+                if (EditorUtility.IsPersistent(go) || go.scene != Root.gameObject.scene) continue;
+                bool parentSelected = false;
+                for (Transform p = go.transform.parent; p != null; p = p.parent) if (chosen.Contains(p.gameObject)) parentSelected = true;
+                if (parentSelected) continue;
+                Undo.SetTransformParent(go.transform, Root.transform, "Lier à Blender");
+            }
+            LiveLinkCodec.Discover(Root);
+            EditorSceneManager.MarkSceneDirty(Root.gameObject.scene);
+            nextTick = 0;
+        }
+
+        static void Tick()
+        {
+            if (EditorApplication.isPlayingOrWillChangePlaymode || EditorApplication.isCompiling) return;
+            double now = EditorApplication.timeSinceStartup;
+            if (transport == null)
+            {
+                if (wantsRunning && now >= nextListen) Listen();
+                return;
+            }
+            try
+            {
+                if (hello) ValidateRoot();
+                if (!string.IsNullOrEmpty(transport.Error)) { LastError = transport.Error; transport.Error = null; }
+                // Finish applying the current message before processing further deltas or sending changes.
+                if (import != null)
+                {
+                    AdvanceImport();
+                    return;
+                }
+                int handled = 0;
+                while (handled++ < 16 && transport.TryRead(out var incoming))
+                {
+                    if (incoming.Kind == LocalTransport.EventKind.Connected)
+                    {
+                        LiveLinkPreview.Stop();
+                        HasSnapshot = false; hello = false;
+                        connectedAt = now;
+                        continue;
+                    }
+                    if (incoming.Kind == LocalTransport.EventKind.Disconnected)
+                    {
+                        LiveLinkPreview.Stop();
+                        HasSnapshot = false; hello = false;
+                        continue;
+                    }
+                    SyncMessage message = incoming.Message;
+                    if (message == null || message.protocol != 1 || message.source != "blender" || !Guid.TryParse(message.session, out _)) throw new ArgumentException("Message Blender incompatible.");
+                    if (message.type == "hello")
+                    {
+                        if (hello) throw new ArgumentException("Initialisation reçue deux fois.");
+                        AcceptHello(message);
+                        continue;
+                    }
+                    if (!hello || message.session != remoteSession) throw new ArgumentException("Session Blender incompatible.");
+                    if (message.type == "preview_request")
+                    {
+                        LiveLinkPreview.Configure(message.previewEnabled, message.previewWidth);
+                        continue;
+                    }
+                    if (message.type == "ack") { AcceptAck(message.received); continue; }
+                    if (message.type == "notice") { Suspend(message.status, send: false); continue; }
+                    if (rejectedScene != null && !HasSnapshot) continue;
+                    if (message.type != "sync") throw new ArgumentException("Message Blender inattendu.");
+                    if (message.sequence > 0 && message.sequence <= received) { SendAck(); continue; }
+                    if (message.sequence != received + 1) throw new ArgumentException("Séquence Blender interrompue.");
+                    connectedAt = now;
+                    if (message.phase == "complete")
+                    {
+                        if (streaming == null || message.full || (message.objects?.Length ?? 0) != 0 || (message.deleted?.Length ?? 0) != 0)
+                            throw new ArgumentException("Fin d'import inattendue.");
+                        streaming = null;
+                        received = message.sequence;
+                        HasSnapshot = hasHistory = true;
+                        SendAck();
+                        continue;
+                    }
+                    if (message.phase == "layout")
+                    {
+                        if (streaming != null || !message.full || message.meshTotal < 0 ||
+                            message.meshTotal != (message.objects?.Count(record => record?.kind == "MESH") ?? 0))
+                            throw new ArgumentException("Hiérarchie progressive invalide.");
+                        streaming = new LiveLinkCodec.ProgressiveState(message.meshTotal);
+                    }
+                    else if (message.phase == "geometry")
+                    {
+                        if (streaming == null || message.full || (message.deleted?.Length ?? 0) != 0)
+                            throw new ArgumentException("Lot de géométrie inattendu.");
+                    }
+                    else
+                    {
+                        if (message.phase != null || streaming != null || (!HasSnapshot && !message.full))
+                            throw new ArgumentException("Attente d'une scène Blender complète.");
+                        if (!message.full && !PrepareChanges(message)) return;
+                    }
+                    import = new LiveLinkCodec.ApplyWork(Root, message, RememberRemoteChange, streaming);
+                    importingMessage = message;
+                    if (message.full)
+                    {
+                        baseline.Clear();
+                        HasSnapshot = false;
+                    }
+                    AdvanceImport();
+                    return;
+                }
+                if (IsConnected && !HasSnapshot && rejectedScene == null && now - connectedAt > (IsStreaming ? 120 : 30))
+                    throw new InvalidOperationException("Aucun lot Blender reçu dans le délai imparti.");
+                if (HasSnapshot && IsConnected && pending == null && now >= nextTick)
+                {
+                    nextTick = now + interval;
+                    SendChanges();
+                }
+                if (HasSnapshot && IsConnected && pending == null) LiveLinkPreview.Tick(transport, session);
+                if (now >= nextSave)
+                {
+                    nextSave = now + 2;
+                    LiveLinkCodec.SaveAssets();
+                }
+            }
+            catch (Exception ex)
+            {
+                LastError = ex.Message;
+                EndImport();
+                HasSnapshot = false;
+                hello = false;
+                transport?.Disconnect();
+                Debug.LogWarning("Blender Unity Live : " + ex.Message);
+            }
+        }
+
+        static void AcceptHello(SyncMessage message)
+        {
+            var reply = new SyncMessage { type = "hello", session = session, live = 1, progressive = 1, sceneName = SceneManager.GetActiveScene().name };
+            currentSourceScene = message.sceneId;
+            if (message.live != 1 || !Guid.TryParse(message.sceneId, out _))
+            {
+                LastError = "Mettre à jour le module Blender avec cette version du lien.";
+                reply.status = LastError;
+                transport.Send(LiveLinkJson.Serialize(reply));
+                return;
+            }
+
+            var previousRoot = Root;
+            GetOrCreateRoot();
+            ValidateRoot();
+            if (previousRoot != Root) ResetHistory();
+            RestoreHistory(message);
+            reply.session = session;
+            bool sameSource = Root.sourceSceneId == message.sceneId;
+            bool sameSession = sameSource && remoteSession == message.session;
+            bool replace = confirmedScene == message.sceneId;
+            bool resume = !replace && sameSession && hasHistory && message.resume;
+            PeerName = (message.sceneName ?? "Blender");
+            reply.sceneId = Root.linkId;
+            if (!replace && rejectedScene != null && sameSource)
+            {
+                reply.status = LastError ?? "Liaison suspendue.";
+                transport.Send(LiveLinkJson.Serialize(reply));
+                return;
+            }
+            if (!resume && !replace && Root.transform.childCount != 0 && !(sameSession && !hasHistory))
+            {
+                rejectedScene = message.sceneId;
+                LastError = sameSource ? "Historique indisponible. Le contenu Unity reste en place."
+                    : "Une autre scène Blender est ouverte. Le contenu Unity reste en place.";
+                reply.status = LastError;
+                transport.Send(LiveLinkJson.Serialize(reply));
+                return;
+            }
+
+            rejectedScene = confirmedScene = null;
+            if (!resume)
+            {
+                SessionState.EraseString(HistoryKey);
+                ResetHistory();
+                Root.sourceSceneId = message.sceneId;
+                EditorUtility.SetDirty(Root);
+                EditorSceneManager.MarkSceneDirty(Root.gameObject.scene);
+            }
+            else AcceptAck(message.received, allowZero: true);
+            remoteSession = message.session;
+            hello = true;
+            HasSnapshot = resume && streaming == null;
+            LastError = "";
+            reply.resume = resume;
+            reply.received = received;
+            transport.Send(LiveLinkJson.Serialize(reply));
+            if (resume && pending != null) transport.Send(pending);
+        }
+
+        static void AcceptAck(int revision, bool allowZero = false)
+        {
+            if (revision < (allowZero ? 0 : 1) || revision > sequence) throw new ArgumentException("Accusé de réception Unity invalide.");
+            if (revision == sequence) { pending = null; pendingMessage = null; }
+        }
+
+        static void SendAck() => transport.Send(LiveLinkJson.Serialize(new SyncMessage { type = "ack", session = session, received = received }));
+
+        static void Suspend(string reason, bool send)
+        {
+            LiveLinkPreview.Stop();
+            rejectedScene = currentSourceScene;
+            LastError = string.IsNullOrEmpty(reason) ? "Liaison suspendue." : reason;
+            HasSnapshot = false;
+            if (send) transport.Send(LiveLinkJson.Serialize(new SyncMessage { type = "notice", session = session, status = LastError }));
+        }
+
+        static readonly string[] ModelFields = { "name", "kind", "parentId", "position", "rotation", "scale", "visible", "camera", "light", "mesh", "materials" };
+
+        static bool PrepareChanges(SyncMessage message)
+        {
+            var markers = LiveLinkCodec.Discover(Root);
+            foreach (var incoming in message.objects ?? Array.Empty<ObjectRecord>())
+            {
+                if (!markers.TryGetValue(incoming.id, out var marker))
+                {
+                    if (baseline.ContainsKey(incoming.id) || HasPending(incoming.id, null))
+                    {
+                        Suspend("Conflit sur l’objet supprimé dans Unity : " + incoming.name, send: true);
+                        return false;
+                    }
+                    continue;
+                }
+                var mask = incoming.fields;
+                if (mask != null && (mask.Length > ModelFields.Length || mask.Any(field => !ModelFields.Contains(field))))
+                    throw new ArgumentException("Champs Blender invalides.");
+                bool geometry = mask == null || mask.Contains("mesh");
+                bool materials = mask == null || mask.Contains("materials");
+                if (geometry && marker.TryGetComponent<MeshFilter>(out var filter)) LiveLinkMeshCache.Invalidate(filter.sharedMesh);
+                var local = LiveLinkCodec.CaptureObject(Root, marker, geometry, materials);
+                baseline.TryGetValue(incoming.id, out var previous);
+                if (HasPending(incoming.id, mask) || previous == null ||
+                    Overlap(mask, local.ChangedFields(previous, geometry && local.Geometry != previous.Geometry,
+                        materials && !local.HasSameMaterials(previous))))
+                {
+                    Suspend("Modifications en conflit : " + incoming.name, send: true);
+                    return false;
+                }
+                if (mask != null) UseLocalForOtherFields(incoming, local.Record);
+            }
+            foreach (string id in message.deleted ?? Array.Empty<string>())
+            {
+                if (!markers.TryGetValue(id, out var marker)) continue;
+                var local = LiveLinkCodec.CaptureObject(Root, marker);
+                if (HasPending(id, null) || !baseline.TryGetValue(id, out var previous) || local.Geometry != previous.Geometry ||
+                    !local.HasSameMetadata(previous) || !local.HasSameMaterials(previous))
+                {
+                    Suspend("Conflit avec la suppression de : " + local.Record.name, send: true);
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        static bool HasPending(string id, string[] fields)
+        {
+            if (pendingMessage == null) return false;
+            if (pendingMessage.deleted.Contains(id)) return true;
+            return pendingMessage.objects.Any(record => record.id == id && Overlap(fields, record.fields));
+        }
+
+        static bool Overlap(string[] a, string[] b)
+        {
+            if (a?.Length == 0 || b?.Length == 0) return false;
+            if (a == null || b == null || a.Contains("kind") || b.Contains("kind")) return true;
+            return a.Any(b.Contains) || (a.Contains("parentId") && b.Any(IsTransform)) ||
+                (b.Contains("parentId") && a.Any(IsTransform));
+        }
+
+        static bool IsTransform(string field) => field == "position" || field == "rotation" || field == "scale";
+
+        static void UseLocalForOtherFields(ObjectRecord incoming, ObjectRecord local)
+        {
+            var fields = incoming.fields;
+            if (!fields.Contains("name")) incoming.name = local.name;
+            if (!fields.Contains("kind")) incoming.kind = local.kind;
+            if (!fields.Contains("parentId")) incoming.parentId = local.parentId;
+            if (!fields.Contains("position")) incoming.position = local.position;
+            if (!fields.Contains("rotation")) incoming.rotation = local.rotation;
+            if (!fields.Contains("scale")) incoming.scale = local.scale;
+            if (!fields.Contains("visible")) incoming.visible = local.visible;
+            if (!fields.Contains("camera")) incoming.camera = null;
+            if (!fields.Contains("light")) incoming.light = null;
+            if (!fields.Contains("mesh")) incoming.mesh = null;
+            if (!fields.Contains("materials")) incoming.materials = null;
+        }
+
+        static void RememberRemoteChange(ObjectRecord incoming, LiveLinkObject marker)
+        {
+            if (importingMessage.phase == "layout" && incoming.kind == "MESH") streaming.Targets[incoming.id] = marker;
+            baseline.TryGetValue(incoming.id, out var previous);
+            bool sameKind = previous != null && previous.Record.kind == incoming.kind;
+            bool captureGeometry = !sameKind || incoming.mesh != null || incoming.meshRef != null;
+            bool captureMaterials = !sameKind || incoming.materials != null || incoming.materialRef != null;
+            var current = LiveLinkCodec.CaptureObject(Root, marker, captureGeometry, captureMaterials);
+            if (!captureGeometry) current.Geometry = previous.Geometry;
+            if (!captureMaterials) current.Record.materials = previous.Record.materials;
+            if (sameKind && incoming.fields != null)
+            {
+                // Keep unsent local edits outside the received mask visible to SendChanges.
+                current.Record.fields = incoming.fields;
+                var camera = current.Record.camera;
+                var light = current.Record.light;
+                UseLocalForOtherFields(current.Record, previous.Record);
+                current.Record.camera = incoming.fields.Contains("camera") ? camera : previous.Record.camera;
+                current.Record.light = incoming.fields.Contains("light") ? light : previous.Record.light;
+                if (!captureMaterials) current.Record.materials = previous.Record.materials;
+                current.Record.fields = null;
+            }
+            baseline[incoming.id] = current;
+        }
+
+        static void AdvanceImport()
+        {
+            if (!import.Step()) return;
+            foreach (string id in importingMessage.deleted ?? Array.Empty<string>()) baseline.Remove(id);
+            received = importingMessage.sequence;
+            EndImport();
+            HasSnapshot = streaming == null;
+            hasHistory = true;
+            SendAck();
+            LastError = "";
+            SceneView.RepaintAll();
+        }
+
+        static void EndImport()
+        {
+            import?.Dispose();
+            import = null;
+            importingMessage = null;
+        }
+
+        static void SendChanges()
+        {
+            var fresh = LiveLinkCodec.Capture(Root, serializeSignatures: false);
+            var changed = new List<ObjectRecord>();
+            foreach (var pair in fresh)
+            {
+                RecordState state = pair.Value;
+                baseline.TryGetValue(pair.Key, out var previous);
+                bool geometryChanged = previous == null || previous.Geometry != state.Geometry;
+                bool materialsChanged = previous == null || !state.HasSameMaterials(previous);
+                if (previous != null && !geometryChanged && !materialsChanged && state.HasSameMetadata(previous)) continue;
+                // Payload omission is intentional: transform edits preserve Blender modifiers/material nodes.
+                ObjectRecord record = state.Record;
+                changed.Add(new ObjectRecord
+                {
+                    id = record.id, name = record.name, kind = record.kind, parentId = record.parentId,
+                    position = record.position, rotation = record.rotation, scale = record.scale, visible = record.visible,
+                    light = record.light, camera = record.camera,
+                    fields = state.ChangedFields(previous, geometryChanged, materialsChanged),
+                    mesh = geometryChanged ? record.mesh : null,
+                    materials = materialsChanged ? record.materials : null
+                });
+            }
+            string[] deleted = baseline.Keys.Where(id => !fresh.ContainsKey(id)).ToArray();
+            if (changed.Count > 0 || deleted.Length > 0)
+            {
+                var message = new SyncMessage { session = session, sequence = sequence + 1, objects = changed.ToArray(), deleted = deleted };
+                pending = LiveLinkJson.Serialize(message);
+                pendingMessage = message;
+                sequence++;
+                transport.Send(pending);
+            }
+            baseline = fresh;
+        }
+    }
+}

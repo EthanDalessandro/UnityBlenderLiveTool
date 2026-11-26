@@ -1,0 +1,1177 @@
+"""Bidirectional local Blender 5 / Unity 6 scene link."""
+bl_info = {
+    "name": "Blender Unity Live",
+    "author": "Blender Unity Live",
+    "version": (0, 1, 6),
+    "blender": (5, 0, 0),
+    "location": "Vue 3D > Barre latérale > Unity Live",
+    "description": "Synchronisation locale bidirectionnelle avec Unity 6",
+    "category": "Import-Export",
+}
+
+import errno
+import hashlib
+import json
+import math
+import select
+import socket
+import time
+import uuid
+from array import array
+
+import bpy
+from bpy.app.handlers import persistent
+from bpy.props import BoolProperty, IntProperty, PointerProperty, StringProperty
+from mathutils import Matrix, Quaternion
+
+from .protocol import Frames, MAX_FRAME, encode, encode_mesh
+from .preview import preview
+
+ID_KEY = "_bul_id"
+_bridge = None
+_paused = False
+_scene_ids = {}
+_transform_fields = {"position", "rotation", "scale"}
+
+
+class SyncConflict(ValueError):
+    pass
+
+
+def _overlap(a, b):
+    if a == set() or b == set():
+        return False
+    if a is None or b is None or "kind" in a or "kind" in b:
+        return True
+    return bool(a & b or ("parentId" in a and b & _transform_fields)
+                or ("parentId" in b and a & _transform_fields))
+_dirty_objects = set()
+_dirty_data = set()
+_all_geometry_dirty = True
+_applying = False
+
+
+def _uid(obj, seen):
+    ident = obj.get(ID_KEY)
+    original_ident = ident
+    try:
+        ident = uuid.UUID(ident).hex if isinstance(ident, str) else None
+    except (ValueError, AttributeError):
+        ident = None
+    if not ident or ident in seen:
+        ident = uuid.uuid4().hex
+    if ident != original_ident:
+        try:
+            obj[ID_KEY] = ident
+        except (TypeError, RuntimeError):
+            # Linked-library objects cannot hold a local persistent identifier.
+            return None
+    seen.add(ident)
+    return ident
+
+
+def _kind(obj):
+    if obj.type in {"MESH", "CURVE", "SURFACE", "FONT", "META"}:
+        return "MESH"
+    return obj.type if obj.type in {"CAMERA", "LIGHT"} else "EMPTY"
+
+
+def _unit(scene):
+    return max(1e-9, float(scene.unit_settings.scale_length))
+
+
+def _rounded(values):
+    return [round(float(v), 6) for v in values]
+
+
+def _mesh_signature(mesh):
+    """Hash numeric buffers directly instead of making a second huge JSON copy."""
+    digest = hashlib.blake2b(digest_size=16)
+    for field in ("vertices", "normals", "uv"):
+        values = mesh[field]
+        digest.update(len(values).to_bytes(8, "little"))
+        digest.update(array("f", values).tobytes())
+    for submesh in mesh["submeshes"]:
+        values = submesh["triangles"]
+        digest.update(len(values).to_bytes(8, "little"))
+        digest.update(array("I", values).tobytes())
+    return digest.digest()
+
+
+def _shared_mesh_key(obj, unit):
+    """Only source meshes with no object-dependent evaluation may share a cache."""
+    if obj.type == "MESH" and obj.mode == "OBJECT" and not obj.modifiers and not obj.data.shape_keys:
+        return obj.data.as_pointer(), unit
+    return None
+
+
+def _controlled_transform(obj):
+    if obj.parent and obj.parent_type != "OBJECT":
+        return True
+    if any(not constraint.mute and constraint.influence > 0 for constraint in obj.constraints):
+        return True
+    animation = obj.animation_data
+    return bool(animation and any(driver.data_path.startswith(
+        ("location", "rotation_", "scale", "delta_", "matrix_")) for driver in animation.drivers))
+
+
+def _same_transform(record, current):
+    if record.get("parentId", "") != current["parentId"]:
+        return False
+    for field in ("position", "scale"):
+        if any(abs(a - b) > 2e-5 for a, b in zip(record[field], current[field])):
+            return False
+    # Quaternions q and -q are identical rotations; normalize the received q.
+    remote = record["rotation"]
+    length = math.sqrt(sum(value * value for value in remote))
+    if length < 1e-12:
+        return False
+    remote = [value / length for value in remote]
+    local = current["rotation"]
+    return min(max(abs(a - b) for a, b in zip(remote, local)),
+               max(abs(a + b) for a, b in zip(remote, local))) <= 2e-5
+
+
+def _material_record(material):
+    color = list(material.diffuse_color) if material else [.8, .8, .8, 1]
+    metallic = material.metallic if material else 0
+    roughness = material.roughness if material else .5
+    if material and material.use_nodes and material.node_tree:
+        node = next((n for n in material.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+        if node:
+            color = list(node.inputs["Base Color"].default_value)
+            metallic = node.inputs["Metallic"].default_value
+            roughness = node.inputs["Roughness"].default_value
+    return {"name": material.name if material else "Material",
+            "color": _rounded(color), "metallic": round(float(metallic), 6),
+            "roughness": round(float(roughness), 6)}
+
+
+def _mesh_record(obj, depsgraph, unit):
+    evaluated = obj.evaluated_get(depsgraph)
+    mesh = evaluated.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)
+    if mesh is None:
+        return {"vertices": [], "normals": [], "uv": [], "submeshes": []}
+    try:
+        mesh.calc_loop_triangles()
+        vertices, normals, uv = [], [], []
+        layer = mesh.uv_layers.active
+        count = len(mesh.loops)
+        # foreach_get avoids repeated RNA calls for every coordinate/corner.
+        positions = array("f", [0.0]) * (len(mesh.vertices) * 3)
+        vertex_indices = array("I", [0]) * count
+        corner_normals = array("f", [0.0]) * (count * 3)
+        texcoords = array("f", [0.0]) * (count * 2)
+        mesh.vertices.foreach_get("co", positions)
+        mesh.loops.foreach_get("vertex_index", vertex_indices)
+        mesh.corner_normals.foreach_get("vector", corner_normals)
+        if layer:
+            layer.data.foreach_get("uv", texcoords)
+        remap, unique = [], {}
+        for corner, vertex in enumerate(vertex_indices):
+            normal_index, uv_index = corner * 3, corner * 2
+            normal = (round(corner_normals[normal_index], 6),
+                      round(corner_normals[normal_index + 2], 6),
+                      round(corner_normals[normal_index + 1], 6))
+            texcoord = (round(texcoords[uv_index], 6), round(texcoords[uv_index + 1], 6))
+            # Keep genuinely separate Blender vertices separate, while sharing
+            # corners with identical normals/UVs. Sharp edges and seams survive.
+            key = (vertex, *normal, *texcoord)
+            index = unique.get(key)
+            if index is None:
+                index = len(vertices) // 3
+                unique[key] = index
+                start = vertex * 3
+                vertices.extend((round(positions[start] * unit, 6),
+                                 round(positions[start + 2] * unit, 6),
+                                 round(positions[start + 1] * unit, 6)))
+                normals.extend(normal)
+                uv.extend(texcoord)
+            remap.append(index)
+        submeshes = [{"triangles": []} for _ in range(max(1, len(mesh.materials)))]
+        triangles = array("I", [0]) * (len(mesh.loop_triangles) * 3)
+        material_indices = array("I", [0]) * len(mesh.loop_triangles)
+        mesh.loop_triangles.foreach_get("loops", triangles)
+        mesh.loop_triangles.foreach_get("material_index", material_indices)
+        for triangle, material in enumerate(material_indices):
+            start = triangle * 3
+            slot = min(material, len(submeshes) - 1)
+            submeshes[slot]["triangles"].extend((remap[triangles[start]],
+                                              remap[triangles[start + 2]],
+                                              remap[triangles[start + 1]]))
+        return {"vertices": vertices, "normals": normals, "uv": uv, "submeshes": submeshes}
+    finally:
+        evaluated.to_mesh_clear()
+
+
+def _metadata(obj, ident, ids, depsgraph, unit, material_cache=None):
+    evaluated = obj.evaluated_get(depsgraph)
+    matrix = evaluated.matrix_world.copy()
+    parent_id = ids.get(obj.parent, "")
+    if parent_id:
+        matrix = obj.parent.evaluated_get(depsgraph).matrix_world.inverted_safe() @ matrix
+    position, rotation, scale = matrix.decompose()
+    # q and -q represent the same orientation; normalize sign for stable deltas.
+    if rotation.w < 0:
+        rotation.negate()
+    result = {"id": ident, "name": obj.name, "kind": _kind(obj),
+              "parentId": parent_id,
+              "position": _rounded((position.x * unit, position.z * unit, position.y * unit)),
+              "rotation": _rounded((-rotation.x, -rotation.z, -rotation.y, rotation.w)),
+              "scale": _rounded((scale.x, scale.z, scale.y)),
+              "visible": not (obj.hide_render or obj.hide_get())}
+    if result["kind"] == "MESH":
+        def record(material):
+            if material_cache is None:
+                return _material_record(material)
+            key = material.as_pointer() if material else 0
+            if key not in material_cache:
+                material_cache[key] = _material_record(material)
+            return material_cache[key]
+        result["materials"] = ([record(slot.material) for slot in obj.material_slots]
+                               or [record(None)])
+    elif result["kind"] == "LIGHT":
+        light = obj.data
+        result["light"] = {"type": light.type, "color": _rounded(light.color),
+                           "energy": round(light.energy, 6),
+                           "range": round(light.cutoff_distance * unit, 6),
+                           "spotAngle": round(math.degrees(light.spot_size), 6) if light.type == "SPOT" else 45}
+    elif result["kind"] == "CAMERA":
+        camera = obj.data
+        # Render aspect and sensor fit affect the actual vertical camera angle.
+        frame = camera.view_frame(scene=bpy.context.scene)
+        vertical = max(abs(corner.y / corner.z) for corner in frame) if camera.type != "ORTHO" else 0
+        result["camera"] = {"orthographic": camera.type == "ORTHO",
+                            "fov": round(math.degrees(2 * math.atan(vertical)), 6) if vertical else 50,
+                            "orthoSize": round(max(abs(corner.y) for corner in frame) * unit, 6),
+                            "near": round(camera.clip_start * unit, 6),
+                            "far": round(camera.clip_end * unit, 6)}
+    return result
+
+
+class Bridge:
+    def __init__(self, scene):
+        self.scene_uid = scene.session_uid
+        self.scene_id = _scene_ids.setdefault(scene.session_uid, uuid.uuid4().hex)
+        self.session = uuid.uuid4().hex
+        self.peer_session = None
+        self.peer_name = ""
+        self.progressive = False
+        self.stream = None
+        self.stream_end = 0
+        self.preview_request = None
+        self.blocked = False
+        self.sequence = 0
+        self.remote_revision = 0
+        self.ack_due = False
+        self.pending = {}
+        self.pending_fields = {}
+        self.unsent = []
+        self.sock = None
+        self.connecting = False
+        self.ready = False
+        self.frames = Frames()
+        self.outgoing = bytearray()
+        self.next_connect = 0
+        self.connect_started = 0
+        self.last_tick = 0
+        self.next_geometry = 0
+        self.geometry_collection_uid = None
+        self.baseline = {}
+        self.geometry = {}
+        self.materials = {}
+        self.full = True
+        self.port = scene.bul_settings.port
+        self.last_unit = _unit(scene)
+        self.received = 0
+        self.sent = 0
+        self.ui_dirty = True
+        self.next_redraw = 0
+
+    @property
+    def scene(self):
+        for scene in bpy.data.scenes:
+            if scene.session_uid == self.scene_uid:
+                return scene
+        return None
+
+    def status(self, text):
+        scene = self.scene
+        if scene is not None:
+            if scene.bul_settings.status != text:
+                scene.bul_settings.status = text
+                self.ui_dirty = True
+
+    def close(self, reason="Arrêté"):
+        if self.sock:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+        self.sock = None
+        self.ready = False
+        self.blocked = False
+        self.preview_request = None
+        if preview.scene_uid == self.scene_uid:
+            preview.clear()
+        self.connecting = False
+        self.outgoing.clear()
+        self.frames = Frames()
+        self.next_connect = time.monotonic() + 2
+        self.status(reason)
+
+    def queue(self, message):
+        payload = encode(message)
+        if len(self.outgoing) + len(payload) > MAX_FRAME + 1:
+            raise ValueError("Envoi saturé : réduire la scène ou la fréquence")
+        self.outgoing.extend(payload)
+
+    def envelope(self, kind):
+        return {"protocol": 1, "type": kind, "source": "blender", "session": self.session}
+
+    def acknowledge(self, revision):
+        if not 0 <= revision <= self.sequence:
+            raise ValueError("Accusé de réception Blender invalide")
+        for seq in list(self.pending):
+            if seq <= revision:
+                del self.pending[seq]
+                del self.pending_fields[seq]
+        if self.stream_end and revision >= self.stream_end:
+            self.stream_end = 0
+        if not self.pending and not self.full and self.stream is None:
+            self.status("Synchronisé · " + self.peer_name)
+
+    def queue_sync(self, message):
+        seq = self.sequence + 1
+        payload = encode(dict(message, sequence=seq))
+        if len(self.pending) >= 16 or sum(map(len, self.pending.values())) + len(payload) > MAX_FRAME * 2:
+            raise ValueError("Trop de changements en attente")
+        self.sequence = seq
+        self.pending[seq] = payload
+        fields = {obj["id"]: (set(obj["fields"]) if "fields" in obj else None) for obj in message["objects"]}
+        fields.update((ident, None) for ident in message["deleted"])
+        self.pending_fields[seq] = fields
+        self.unsent.append(seq)
+        self.status("Synchronisation · " + self.peer_name)
+
+    def accept_hello(self, message):
+        self.peer_name = str(message.get("sceneName", "Unity"))[:128]
+        if message.get("status") or message.get("live") != 1:
+            self.blocked = True
+            self.status(str(message.get("status") or "Mettre à jour le package Unity.")[:155])
+            return
+        resume = message.get("resume") is True
+        self.progressive = message.get("progressive") == 1
+        if resume:
+            if message["session"] != self.peer_session:
+                raise ValueError("La session Unity a changé pendant la reprise")
+            self.acknowledge(message.get("received", 0))
+        else:
+            self.sequence = self.remote_revision = 0
+            self.ack_due = False
+            self.full = True
+            self.stream = None
+            self.stream_end = 0
+            self.pending.clear()
+            self.pending_fields.clear()
+            self.baseline.clear()
+            self.geometry.clear()
+            self.materials.clear()
+        self.unsent = list(self.pending)
+        self.peer_session = message["session"]
+        self.ready = True
+        self.status(("Reprise · " if resume else "Import initial · ") + self.peer_name)
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setblocking(False)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        code = self.sock.connect_ex(("127.0.0.1", self.port))
+        accepted = {0, errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY, 10035, 10036, 10037}
+        if code not in accepted:
+            self.close("En attente de Unity…")
+            return
+        self.connecting = True
+        self.connect_started = time.monotonic()
+        self.status("Connexion à Unity…")
+
+    def network(self):
+        if not self.sock:
+            if time.monotonic() >= self.next_connect:
+                self.connect()
+            return
+        if self.connecting:
+            _, writable, exceptional = select.select([], [self.sock], [self.sock], 0)
+            if exceptional or time.monotonic() - self.connect_started > 5:
+                self.close("En attente de Unity…")
+                return
+            if not writable:
+                return
+            if self.sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR):
+                self.close("En attente de Unity…")
+                return
+            self.connecting = False
+            hello = self.envelope("hello")
+            hello.update(live=1, progressive=1, sceneId=self.scene_id, sceneName=self.scene.name,
+                         resume=self.peer_session is not None, received=self.remote_revision)
+            self.queue(hello)
+        elif not self.ready and not self.blocked and time.monotonic() - self.connect_started > 10:
+            self.close("Unity ne répond pas au protocole")
+            return
+        # Bound work per UI tick; never block Blender's main thread on I/O.
+        for _ in range(16):
+            if not self.outgoing:
+                break
+            try:
+                count = self.sock.send(memoryview(self.outgoing)[:262144])
+            except BlockingIOError:
+                break
+            if count == 0:
+                raise ConnectionError("Connexion fermée")
+            del self.outgoing[:count]
+        for _ in range(16):
+            try:
+                data = self.sock.recv(262144)
+            except BlockingIOError:
+                break
+            if not data:
+                raise ConnectionError("Unity déconnecté")
+            for message in self.frames.feed(data):
+                if message["type"] == "hello":
+                    self.accept_hello(message)
+                elif self.ready:
+                    if message["session"] != self.peer_session:
+                        raise ValueError("Session Unity incompatible")
+                    if message["type"] in {"preview", "preview_status"}:
+                        if self.scene.bul_settings.unity_preview:
+                            if message["type"] == "preview":
+                                try:
+                                    preview.receive(self.scene, message)
+                                except (ValueError, TypeError) as error:
+                                    preview.status = str(error)
+                            else:
+                                preview.status = message["status"][:155]
+                            self.ui_dirty = True
+                        continue
+                    if message["type"] == "ack":
+                        self.acknowledge(message["received"])
+                        continue
+                    if message["type"] == "notice":
+                        self.blocked = True
+                        self.ready = False
+                        self.status(message["status"][:155])
+                        continue
+                    seq = message.get("sequence", 0)
+                    if not 0 < seq <= self.remote_revision + 1:
+                        raise ValueError("Séquence Unity interrompue")
+                    if seq > self.remote_revision:
+                        try:
+                            self.apply(message)
+                        except SyncConflict as conflict:
+                            # Do not acknowledge or overwrite either editor's changes.
+                            self.status(str(conflict)[:155])
+                            self.blocked = True
+                            self.ready = False
+                            self.queue(dict(self.envelope("notice"), status=str(conflict)[:250]))
+                            continue
+                        self.remote_revision = seq
+                    self.ack_due = True
+
+        if self.ready and not self.outgoing:
+            if self.ack_due:
+                self.queue(dict(self.envelope("ack"), received=self.remote_revision))
+                self.ack_due = False
+            else:
+                while self.unsent:
+                    payload = self.pending.get(self.unsent.pop(0))
+                    if payload is not None:
+                        self.outgoing.extend(payload)
+                        break
+                if not self.outgoing:
+                    self.request_preview()
+
+    def request_preview(self):
+        if not self.progressive:
+            return
+        settings = self.scene.bul_settings
+        value = (settings.unity_preview, settings.preview_width)
+        if value == self.preview_request:
+            return
+        self.preview_request = value
+        self.queue(dict(self.envelope("preview_request"), previewEnabled=value[0], previewWidth=value[1]))
+        if value[0]:
+            preview.subscribe(self.scene)
+        else:
+            preview.clear()
+
+    def objects(self):
+        seen, result = set(), {}
+        for obj in self.scene.objects:
+            if obj.library or obj.is_library_indirect:
+                continue
+            ident = _uid(obj, seen)
+            if ident:
+                result[obj] = ident
+        return result
+
+    def collect(self, force=False, suppress_ids=None, suppress_fields=None, geometry_allowed=True):
+        global _all_geometry_dirty
+        ids = self.objects()
+        # Flush the editable BMesh before acquiring evaluated objects. Acquiring
+        # the graph first can leave to_mesh() one edit behind indefinitely.
+        editing = set()
+        for obj in ids:
+            if obj.mode == "EDIT" and obj.type == "MESH":
+                editing.add(obj)
+                if geometry_allowed or force or ids[obj] not in self.baseline:
+                    obj.update_from_editmode()
+        if editing and (geometry_allowed or force or any(ids[obj] not in self.baseline for obj in editing)):
+            bpy.context.view_layer.update()
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        unit = _unit(self.scene)
+        if unit != self.last_unit:
+            force = True
+            self.last_unit = unit
+        changed, current = [], {}
+        next_geometry = self.geometry.copy()
+        next_materials = {}
+        shared_evaluated, material_cache = {}, {}
+        collection = self.scene.bul_settings.geometry_collection
+        scoped_objects = set(collection.all_objects) if collection else None
+        dirty_shared_data = {obj.data.as_pointer() for obj in ids
+                             if obj.as_pointer() in _dirty_objects and _shared_mesh_key(obj, unit)}
+        suppress_ids = suppress_ids or set()
+        suppress_fields = suppress_fields or {}
+        for obj, ident in ids.items():
+            metadata = _metadata(obj, ident, ids, depsgraph, unit, material_cache)
+            previous = self.baseline.get(ident)
+            material_signature = metadata.get("materials")
+            current[ident] = metadata
+            suppressed = suppress_fields.get(ident, set())
+            dirty = force or ident not in self.baseline or _all_geometry_dirty
+            if obj.as_pointer() in _dirty_objects or (obj.data and obj.data.as_pointer() in _dirty_data):
+                dirty = True
+            if obj.data and obj.data.as_pointer() in dirty_shared_data:
+                dirty = True
+            if obj in editing:
+                dirty = True
+            mesh = None
+            mesh_changed = False
+            new_mesh = previous is None or previous["kind"] != "MESH"
+            scoped = scoped_objects is None or obj in scoped_objects
+            if metadata["kind"] == "MESH" and (dirty or new_mesh) and (force or new_mesh or (geometry_allowed and scoped)):
+                shared_key = _shared_mesh_key(obj, unit)
+                cached = shared_evaluated.get(shared_key) if shared_key else None
+                if cached:
+                    mesh, mesh_signature = cached
+                else:
+                    mesh = _mesh_record(obj, depsgraph, unit)
+                    mesh_signature = _mesh_signature(mesh)
+                    if shared_key:
+                        shared_evaluated[shared_key] = mesh, mesh_signature
+                mesh_changed = self.geometry.get(ident) != mesh_signature
+                next_geometry[ident] = mesh_signature
+            # Ignore only fields actually supplied by the peer. A pending local
+            # mesh/material edit on the same UUID must survive a transform delta.
+            changed_fields = {
+                key for key, value in metadata.items()
+                if key != "id" and key not in suppressed and value != (previous or {}).get(key)}
+            send_mesh = mesh is not None and "mesh" not in suppressed and (
+                force or mesh_changed or previous is None)
+            if force or changed_fields or send_mesh:
+                record = metadata.copy()
+                if send_mesh:
+                    record["mesh"] = mesh
+                    changed_fields.add("mesh")
+                if "materials" in record and ("materials" in suppressed or (
+                        not force and self.materials.get(ident) == material_signature)):
+                    del record["materials"]
+                if not force and previous is not None:
+                    record["fields"] = sorted(changed_fields)
+                if ident not in suppress_ids:
+                    changed.append(record)
+            if material_signature is not None:
+                # Keep a separate payload baseline so transform deltas preserve
+                # existing material node graphs on the opposite endpoint.
+                next_materials[ident] = material_signature
+        deleted = [ident for ident in self.baseline if ident not in current and ident not in suppress_ids]
+        self.baseline = current
+        self.geometry = {ident: value for ident, value in next_geometry.items() if ident in current}
+        self.materials = next_materials
+        if geometry_allowed:
+            _dirty_objects.clear()
+            _dirty_data.clear()
+            _all_geometry_dirty = False
+        return changed, deleted
+
+    def sync(self):
+        global _all_geometry_dirty
+        if not self.ready or self.outgoing or self.unsent or len(self.pending) >= 15:
+            return
+        if self.progressive and (self.full or self.stream is not None or self.stream_end):
+            if not self.pending:
+                if self.full:
+                    self.start_stream()
+                elif self.stream is not None:
+                    self.stream_geometry()
+            return
+        previous = self.baseline, self.geometry, self.materials
+        now = time.monotonic()
+        collection = self.scene.bul_settings.geometry_collection
+        collection_uid = collection.session_uid if collection is not None else None
+        if collection_uid != self.geometry_collection_uid:
+            self.geometry_collection_uid = collection_uid
+            _all_geometry_dirty = True
+            self.next_geometry = 0
+        geometry_allowed = self.full or now >= self.next_geometry
+        changed, deleted = self.collect(force=self.full, geometry_allowed=geometry_allowed)
+        if geometry_allowed:
+            self.next_geometry = time.monotonic() + .25
+        if changed or deleted or self.full:
+            message = self.envelope("sync")
+            message.update(full=self.full, objects=changed, deleted=deleted)
+            try:
+                self.queue_sync(message)
+            except Exception:
+                # A failed serialization/queue must never consume local edits.
+                self.baseline, self.geometry, self.materials = previous
+                _all_geometry_dirty = True
+                raise
+            self.sent += len(changed)
+            self.ui_dirty = True
+            self.full = False
+
+    def start_stream(self):
+        global _all_geometry_dirty
+        ids = self.objects()
+        graph = bpy.context.evaluated_depsgraph_get()
+        unit = _unit(self.scene)
+        material_cache = {}
+        metadata = {ident: _metadata(obj, ident, ids, graph, unit, material_cache)
+                    for obj, ident in ids.items()}
+        meshes = [(ident, obj) for obj, ident in ids.items() if metadata[ident]["kind"] == "MESH"]
+        layout = [{k: v for k, v in record.items() if k != "materials"} for record in metadata.values()]
+        message = dict(self.envelope("sync"), phase="layout", full=True,
+                       objects=layout, deleted=[], meshTotal=len(meshes))
+        self.queue_sync(message)
+        self.baseline = metadata
+        self.materials = {ident: metadata[ident]["materials"] for ident, _ in meshes}
+        self.last_unit = unit
+        self.geometry.clear()
+        self.stream = {"meshes": meshes, "cursor": 0, "unit": unit,
+                       "known": set(), "shared": {}, "carry": None,
+                       "palettes": {}, "known_palettes": set()}
+        self.full = False
+        _dirty_objects.clear()
+        _dirty_data.clear()
+        _all_geometry_dirty = False
+        self.status("Hiérarchie · " + self.peer_name)
+
+    def stream_geometry(self):
+        stream = self.stream
+        meshes = stream["meshes"]
+        if stream["cursor"] == len(meshes) and stream["carry"] is None:
+            self.queue_sync(dict(self.envelope("sync"), phase="complete", full=False, objects=[], deleted=[]))
+            self.stream_end = self.sequence
+            self.stream = None
+            return
+
+        start = time.monotonic()
+        remaining_bytes = 2 * 1024 * 1024
+        remaining_raw = 24 * 1024 * 1024
+        batch = []
+        graph = None
+        while len(batch) < 384 and (not batch or time.monotonic() - start < .010):
+            if stream["carry"] is not None:
+                record, raw = stream["carry"]
+                stream["carry"] = None
+            elif stream["cursor"] == len(meshes):
+                break
+            else:
+                ident, obj = meshes[stream["cursor"]]
+                stream["cursor"] += 1
+                try:
+                    if obj.get(ID_KEY) != ident or _kind(obj) != "MESH":
+                        continue
+                    shared_key = _shared_mesh_key(obj, stream["unit"])
+                    sig = stream["shared"].get(shared_key) if shared_key else None
+                    mesh = None
+                    if sig is None:
+                        if obj.mode == "EDIT" and obj.type == "MESH":
+                            obj.update_from_editmode()
+                            bpy.context.view_layer.update()
+                            graph = None
+                        if graph is None:
+                            graph = bpy.context.evaluated_depsgraph_get()
+                        mesh = _mesh_record(obj, graph, stream["unit"])
+                        sig = _mesh_signature(mesh)
+                        if shared_key:
+                            stream["shared"][shared_key] = sig
+                except ReferenceError:
+                    # A deleted Blender object will also be removed in the next live tick.
+                    continue
+                palette = self.materials[ident]
+                palette_key = tuple(id(material) for material in palette)
+                palette_ref = stream["palettes"].get(palette_key)
+                if palette_ref is None:
+                    palette_ref = hashlib.blake2b(json.dumps(palette, sort_keys=True, separators=(",", ":"))
+                                                  .encode("utf-8"), digest_size=16).hexdigest()
+                    stream["palettes"][palette_key] = palette_ref
+                record = {"id": ident, "meshRef": sig.hex(), "materialRef": palette_ref}
+                if palette_ref not in stream["known_palettes"]:
+                    record["materials"] = palette
+                    stream["known_palettes"].add(palette_ref)
+                raw = 0
+                if sig not in stream["known"]:
+                    raw = 4 * (sum(len(mesh[key]) for key in ("vertices", "normals", "uv"))
+                               + sum(len(submesh["triangles"]) for submesh in mesh["submeshes"]))
+                    record["meshData"] = encode_mesh(mesh)
+                    stream["known"].add(sig)
+                self.geometry[ident] = sig
+            size = len(record.get("meshData", "")) + 200 + 400 * len(record.get("materials", []))
+            if batch and (size > remaining_bytes or raw > remaining_raw):
+                stream["carry"] = record, raw
+                break
+            batch.append(record)
+            remaining_bytes -= size
+            remaining_raw -= raw
+        if batch:
+            self.queue_sync(dict(self.envelope("sync"), phase="geometry", full=False, objects=batch, deleted=[]))
+        self.status(f'Maillages {stream["cursor"]}/{len(meshes)} · {self.peer_name}')
+
+    def apply(self, message):
+        global _applying, _all_geometry_dirty
+        if self.full:
+            raise ValueError("Attente de l’envoi initial Blender")
+        ids = self.objects()
+        by_id = {ident: obj for obj, ident in ids.items()}
+        originals = message.get("objects", [])
+        changed_fields = {record["id"]: set(record.get("fields") or [key for key, value in record.items() if value is not None])
+                          for record in originals}
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        unit = _unit(self.scene)
+        records = []
+        for original in originals:
+            ident = original["id"]
+            mask = set(original["fields"]) if "fields" in original else None
+            obj = by_id.get(ident)
+            if any(ident in fields and _overlap(mask, fields[ident]) for fields in self.pending_fields.values()):
+                raise SyncConflict("Modifications en conflit : " + original["name"])
+            if not obj:
+                if ident in self.baseline:
+                    raise SyncConflict("Conflit sur l’objet supprimé dans Blender : " + original["name"])
+                records.append(original)
+                continue
+            previous = self.baseline.get(ident)
+            local = _metadata(obj, ident, ids, depsgraph, unit)
+            changed = {key for key, value in local.items() if key != "id" and
+                       (previous is None or previous.get(key) != value)}
+            if original.get("mesh") is not None and _kind(obj) == "MESH":
+                if self.geometry.get(ident) != _mesh_signature(_mesh_record(obj, depsgraph, unit)):
+                    changed.add("mesh")
+            if _overlap(mask, changed):
+                raise SyncConflict("Modifications en conflit : " + obj.name)
+            if mask is None:
+                records.append(original)
+                continue
+            # The packet includes a complete object for protocol validation, but
+            # only the named fields may replace a local edit.
+            merged = {key: value for key, value in local.items()
+                      if key not in {"mesh", "materials", "camera", "light"}}
+            merged.update((key, original[key]) for key in mask if key in original)
+            records.append(merged)
+        incoming_ids = {record["id"] for record in records}
+        delete_ids = set(message.get("deleted", []))
+        for ident in delete_ids:
+            obj = by_id.get(ident)
+            if obj and (any(ident in fields for fields in self.pending_fields.values()) or
+                        _metadata(obj, ident, ids, depsgraph, unit) != self.baseline.get(ident) or
+                        (_kind(obj) == "MESH" and self.geometry.get(ident) != _mesh_signature(_mesh_record(obj, depsgraph, unit)))):
+                raise SyncConflict("Conflit avec la suppression de : " + obj.name)
+        if message.get("full"):
+            delete_ids.update(set(by_id) - incoming_ids)
+        # Validate relationships against unchanged existing ancestors as well.
+        parents = {ident: (obj.parent.get(ID_KEY, "") if obj.parent else "") for ident, obj in by_id.items()}
+        parents.update({record["id"]: record.get("parentId", "") for record in records})
+        finished = set()
+        for start in incoming_ids:
+            path, ident = set(), start
+            while ident in parents and ident not in finished:
+                if ident in path:
+                    raise ValueError("Hiérarchie cyclique reçue")
+                path.add(ident)
+                ident = parents[ident]
+            finished.update(path)
+        # Preflight the complete batch before deleting or modifying anything.
+        # Blender object datablocks can belong to more than one scene, and
+        # replacing/removing one would otherwise affect an unrelated scene.
+        for ident in incoming_ids | delete_ids:
+            obj = by_id.get(ident)
+            if not obj:
+                continue
+            if obj.mode != "OBJECT":
+                raise SyncConflict("Objet en cours d’édition dans Blender : " + obj.name)
+            if len(obj.users_scene) > 1:
+                raise ValueError("Objet partagé entre plusieurs scènes : " + obj.name +
+                                 ". Créer une copie propre à cette scène avant la synchronisation.")
+        preserve_transform = {ident for ident, mask in changed_fields.items()
+                              if ident in by_id and not mask & (_transform_fields | {"parentId", "kind"})}
+        ids = {obj: ident for ident, obj in by_id.items()}
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        for record in records:
+            obj = by_id.get(record["id"])
+            if not obj or not _controlled_transform(obj):
+                continue
+            converting = obj.type != record["kind"] and not (
+                _kind(obj) == record["kind"] and
+                (record["kind"] == "EMPTY" or (record["kind"] == "MESH" and record.get("mesh") is None)))
+            current = _metadata(obj, record["id"], ids, depsgraph, _unit(self.scene))
+            if converting or not _same_transform(record, current):
+                raise ValueError("Transformation pilotée par contrainte, driver ou parentage spécial : " +
+                                 obj.name + ". Modifier cet objet dans Blender.")
+            preserve_transform.add(record["id"])
+        _applying = True
+        try:
+            for ident in delete_ids:
+                obj = by_id.pop(ident, None)
+                if obj:
+                    bpy.data.objects.remove(obj, do_unlink=True)
+            for record in records:
+                ident = record["id"]
+                obj = by_id.get(ident)
+                previous_obj = obj
+                obj = _ensure_object(self.scene, obj, record)
+                by_id[ident] = obj
+                obj.name = record["name"]
+                obj[ID_KEY] = ident
+                _apply_payload(obj, record, _unit(self.scene))
+                if obj is not previous_obj or record.get("mesh") is not None:
+                    _dirty_objects.add(obj.as_pointer())
+            for record in records:
+                obj = by_id[record["id"]]
+                if record["id"] not in preserve_transform:
+                    parent = by_id.get(record.get("parentId"))
+                    obj.parent = parent if parent != obj else None
+                    obj.matrix_parent_inverse = Matrix.Identity(4)
+                    p, q, s = record["position"], record["rotation"], record["scale"]
+                    unit = _unit(self.scene)
+                    rotation = Quaternion((q[3], -q[0], -q[2], -q[1]))
+                    rotation.normalize()
+                    obj.rotation_mode = "QUATERNION"
+                    obj.location = (p[0] / unit, p[2] / unit, p[1] / unit)
+                    obj.rotation_quaternion = rotation
+                    obj.scale = (s[0], s[2], s[1])
+                visible = record.get("visible", True)
+                obj.hide_set(not visible)
+                obj.hide_render = not visible
+            bpy.context.view_layer.update()
+            # Geometry updates caused by changed dependencies are recorded by
+            # the depsgraph handler. A transform-only delta no longer forces a
+            # complete re-evaluation of every mesh in the Blender scene.
+            previous = self.baseline, self.geometry, self.materials
+            changed, deleted = self.collect(suppress_ids=delete_ids, suppress_fields=changed_fields)
+            if changed or deleted:
+                response = self.envelope("sync")
+                response.update(full=False, objects=changed, deleted=deleted)
+                try:
+                    self.queue_sync(response)
+                except Exception:
+                    self.baseline, self.geometry, self.materials = previous
+                    _all_geometry_dirty = True
+                    raise
+            self.received += len(records)
+            self.ui_dirty = True
+        finally:
+            _applying = False
+
+
+def _ensure_object(scene, obj, record):
+    kind = record["kind"]
+    if obj and obj.type == kind:
+        return obj
+    if obj and _kind(obj) == kind and (kind == "EMPTY" or (kind == "MESH" and record.get("mesh") is None)):
+        # A transform-only delta must preserve native curves, text and rigs.
+        return obj
+    if kind == "MESH":
+        data = bpy.data.meshes.new(record["name"] + "_LiveMesh")
+    elif kind == "LIGHT":
+        data = bpy.data.lights.new(record["name"], "POINT")
+    elif kind == "CAMERA":
+        data = bpy.data.cameras.new(record["name"])
+    else:
+        data = None
+    replacement = bpy.data.objects.new(record["name"], data)
+    if obj:
+        for collection in obj.users_collection:
+            collection.objects.link(replacement)
+        replacement.parent = obj.parent
+        replacement.matrix_parent_inverse = obj.matrix_parent_inverse.copy()
+        replacement.matrix_world = obj.matrix_world.copy()
+        for child in list(obj.children):
+            world = child.matrix_world.copy()
+            child.parent = replacement
+            child.matrix_world = world
+        bpy.data.objects.remove(obj, do_unlink=True)
+    else:
+        collection = bpy.data.collections.get("Blender Unity Live")
+        if collection is None:
+            collection = bpy.data.collections.new("Blender Unity Live")
+            scene.collection.children.link(collection)
+        elif collection.name not in scene.collection.children:
+            scene.collection.children.link(collection)
+        collection.objects.link(replacement)
+    return replacement
+
+
+def _apply_payload(obj, record, unit):
+    payload = record.get("mesh")
+    if payload is not None and obj.type == "MESH":
+        vertices = payload["vertices"]
+        points = [(vertices[i] / unit, vertices[i + 2] / unit, vertices[i + 1] / unit)
+                  for i in range(0, len(vertices), 3)]
+        faces, slots = [], []
+        for slot, submesh in enumerate(payload.get("submeshes", [])):
+            triangles = submesh["triangles"]
+            for i in range(0, len(triangles), 3):
+                faces.append((triangles[i], triangles[i + 2], triangles[i + 1]))
+                slots.append(slot)
+        mesh = bpy.data.meshes.new(obj.name + "_LiveMesh")
+        mesh.from_pydata(points, [], faces)
+        mesh.update()
+        for polygon in mesh.polygons:
+            polygon.use_smooth = True
+        uv = payload.get("uv", [])
+        if uv:
+            layer = mesh.uv_layers.new(name="UVMap")
+            for loop in mesh.loops:
+                index = loop.vertex_index * 2
+                layer.data[loop.index].uv = (uv[index], uv[index + 1])
+        normals = payload.get("normals", [])
+        if normals and points:
+            converted = [(normals[i], normals[i + 2], normals[i + 1]) for i in range(0, len(normals), 3)]
+            mesh.normals_split_custom_set_from_vertices(converted)
+        old = obj.data
+        for material in old.materials:
+            mesh.materials.append(material)
+        obj.data = mesh
+        # A Unity mesh already includes evaluated deformation/modifiers.
+        obj.modifiers.clear()
+        if old.users == 0:
+            bpy.data.meshes.remove(old)
+    if record.get("materials") is not None and obj.type == "MESH":
+        if obj.data.users > 1:
+            obj.data = obj.data.copy()
+        old_materials = list(obj.data.materials)
+        obj.data.materials.clear()
+        for index, material in enumerate(record["materials"]):
+            key = "BUL_" + record["id"] + "_" + str(index)
+            mat = bpy.data.materials.get(key) or bpy.data.materials.new(key)
+            mat.diffuse_color = tuple(max(0, min(1, v)) for v in material["color"])
+            mat.metallic = max(0, min(1, material.get("metallic", 0)))
+            mat.roughness = max(0, min(1, material.get("roughness", .5)))
+            mat.use_nodes = True
+            node = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+            if node:
+                node.inputs["Base Color"].default_value = mat.diffuse_color
+                node.inputs["Metallic"].default_value = mat.metallic
+                node.inputs["Roughness"].default_value = mat.roughness
+            obj.data.materials.append(mat)
+        for mat in old_materials:
+            if mat and mat.users == 0 and mat.name.startswith("BUL_"):
+                bpy.data.materials.remove(mat)
+    if payload is not None and obj.type == "MESH":
+        # Blender clamps material_index while there are no slots, so assign it
+        # only after the final material list has been installed.
+        for polygon, slot in zip(obj.data.polygons, slots):
+            polygon.material_index = slot
+    light = record.get("light")
+    if light and obj.type == "LIGHT":
+        obj.data.type = light["type"]
+        obj.data.color = tuple(max(0, min(1, v)) for v in light["color"])
+        obj.data.energy = max(0, light.get("energy", 100))
+        obj.data.cutoff_distance = max(.001, light.get("range", 10) / unit)
+        if obj.data.type == "SPOT":
+            obj.data.spot_size = math.radians(max(1, min(179, light.get("spotAngle", 45))))
+    camera = record.get("camera")
+    if camera and obj.type == "CAMERA":
+        obj.data.type = "ORTHO" if camera.get("orthographic") else "PERSP"
+        obj.data.sensor_fit = "VERTICAL"
+        obj.data.angle_y = math.radians(max(1, min(179, camera.get("fov", 50))))
+        obj.data.ortho_scale = max(.001, camera.get("orthoSize", 5) * 2 / unit)
+        obj.data.clip_start = max(.0001, camera.get("near", .1) / unit)
+        obj.data.clip_end = max(obj.data.clip_start + .001, camera.get("far", 1000) / unit)
+
+
+@persistent
+def _depsgraph_changed(scene, depsgraph):
+    if not _bridge:
+        return
+    for update in depsgraph.updates:
+        data = update.id
+        if isinstance(data, bpy.types.Object):
+            if update.is_updated_geometry:
+                _dirty_objects.add(data.original.as_pointer())
+        elif isinstance(data, (bpy.types.Mesh, bpy.types.Curve, bpy.types.MetaBall)):
+            _dirty_data.add(data.original.as_pointer())
+
+
+@persistent
+def _undo_changed(*_args):
+    global _all_geometry_dirty
+    _all_geometry_dirty = True
+
+
+@persistent
+def _file_loaded(*_args):
+    _stop()
+
+
+def _timer():
+    global _bridge, _all_geometry_dirty
+    scene = getattr(bpy.context, "scene", None)
+    if _paused or scene is None:
+        return .25
+    if _bridge and scene.session_uid != _bridge.scene_uid:
+        try:
+            _bridge.close()
+        finally:
+            _bridge = None
+    if not _bridge:
+        _all_geometry_dirty = True
+        _bridge = Bridge(scene)
+    bridge = _bridge
+    try:
+        bridge.network()
+        now = time.monotonic()
+        if bridge.stream is not None or bridge.full or now - bridge.last_tick >= 1 / max(1, bridge.scene.bul_settings.rate):
+            bridge.last_tick = now
+            bridge.sync()
+    except (OSError, ValueError, RuntimeError, ReferenceError, TypeError, KeyError, OverflowError) as error:
+        print("[Blender Unity Live]", type(error).__name__, error)
+        bridge.close("Erreur : " + str(error)[:160])
+    now = time.monotonic()
+    if bridge.ui_dirty and now >= bridge.next_redraw:
+        for area in bpy.context.screen.areas if bpy.context.screen else []:
+            if area.type == "VIEW_3D":
+                area.tag_redraw()
+        bridge.ui_dirty = False
+        active_scene = bridge.scene
+        bridge.next_redraw = now + (.12 if active_scene and active_scene.bul_settings.unity_preview else .25)
+    return .02
+
+
+def _stop():
+    global _bridge
+    if _bridge:
+        _bridge.close()
+        _bridge = None
+
+
+class BUL_Settings(bpy.types.PropertyGroup):
+    port: IntProperty(name="Port local", default=9876, min=1024, max=65535)
+    rate: IntProperty(name="Mises à jour / seconde", default=10, min=1, max=30)
+    status: StringProperty(name="État", default="Arrêté")
+    geometry_collection: PointerProperty(name="Collection modélisée", type=bpy.types.Collection,
+        description="Limiter l’envoi des retouches de maillage à cette collection. Vide : toute la scène")
+    unity_preview: BoolProperty(name="Aperçu caméra Unity", default=False,
+        description="Afficher le rendu de la caméra Unity dans la vue 3D")
+    preview_width: IntProperty(name="Largeur de l’aperçu", min=256, max=640, default=512)
+
+
+class BUL_OT_start(bpy.types.Operator):
+    bl_idname = "bul.start"
+    bl_label = "Reprendre la liaison"
+
+    def execute(self, context):
+        global _paused, _bridge
+        _paused = False
+        if _bridge and _bridge.scene_uid == context.scene.session_uid:
+            _bridge.port = context.scene.bul_settings.port
+            _bridge.next_connect = 0
+        elif _bridge:
+            _bridge.close()
+            _bridge = None
+        if not bpy.app.timers.is_registered(_timer):
+            bpy.app.timers.register(_timer, first_interval=.05, persistent=True)
+        return {"FINISHED"}
+
+
+class BUL_OT_stop(bpy.types.Operator):
+    bl_idname = "bul.stop"
+    bl_label = "Mettre la liaison en pause"
+
+    def execute(self, context):
+        global _paused, _bridge
+        _paused = True
+        if _bridge:
+            _bridge.close("En pause")
+            if _bridge.scene is None:
+                _bridge = None
+        if context.scene and context.scene.bul_settings.status != "En pause":
+            context.scene.bul_settings.status = "En pause"
+        return {"FINISHED"}
+
+
+class BUL_PT_panel(bpy.types.Panel):
+    bl_label = "Blender Unity Live"
+    bl_idname = "BUL_PT_panel"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Unity Live"
+
+    def draw(self, context):
+        layout = self.layout
+        settings = context.scene.bul_settings
+        layout.label(text="En pause" if _paused else settings.status, icon="LINKED" if _bridge and _bridge.ready else "UNLINKED")
+        column = layout.column()
+        column.enabled = _paused
+        column.prop(settings, "port")
+        layout.prop(settings, "rate")
+        layout.prop(settings, "geometry_collection")
+        layout.prop(settings, "unity_preview")
+        if settings.unity_preview:
+            layout.prop(settings, "preview_width")
+            if preview.status:
+                layout.label(text=preview.status)
+        if not _paused:
+            layout.operator("bul.stop", icon="PAUSE")
+        else:
+            layout.operator("bul.start", icon="LINKED")
+
+
+_CLASSES = (BUL_Settings, BUL_OT_start, BUL_OT_stop, BUL_PT_panel)
+
+
+def register():
+    global _paused
+    _paused = False
+    if bpy.app.version < (5, 0, 0):
+        raise RuntimeError("Blender Unity Live nécessite Blender 5.0 minimum")
+    for cls in _CLASSES:
+        bpy.utils.register_class(cls)
+    bpy.types.Scene.bul_settings = PointerProperty(type=BUL_Settings)
+    bpy.app.timers.register(_timer, first_interval=.1, persistent=True)
+    for handlers, callback in ((bpy.app.handlers.depsgraph_update_post, _depsgraph_changed),
+                               (bpy.app.handlers.undo_post, _undo_changed),
+                               (bpy.app.handlers.redo_post, _undo_changed),
+                               (bpy.app.handlers.load_pre, _file_loaded)):
+        if callback not in handlers:
+            handlers.append(callback)
+
+
+def unregister():
+    _stop()
+    preview.clear()
+    if bpy.app.timers.is_registered(_timer):
+        bpy.app.timers.unregister(_timer)
+    _scene_ids.clear()
+    for handlers, callback in ((bpy.app.handlers.depsgraph_update_post, _depsgraph_changed),
+                               (bpy.app.handlers.undo_post, _undo_changed),
+                               (bpy.app.handlers.redo_post, _undo_changed),
+                               (bpy.app.handlers.load_pre, _file_loaded)):
+        if callback in handlers:
+            handlers.remove(callback)
+    if hasattr(bpy.types.Scene, "bul_settings"):
+        del bpy.types.Scene.bul_settings
+    for cls in reversed(_CLASSES):
+        bpy.utils.unregister_class(cls)

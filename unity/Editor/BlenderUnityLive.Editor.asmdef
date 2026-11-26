@@ -1,0 +1,7 @@
+{
+  "name": "BlenderUnityLive.Editor",
+  "rootNamespace": "BlenderUnityLive.Editor",
+  "references": ["BlenderUnityLive.Runtime"],
+  "includePlatforms": ["Editor"],
+  "autoReferenced": true
+}
