@@ -78,7 +78,7 @@ namespace BlenderUnityLive.Editor
 
         internal void SendPreview(string message)
         {
-            if (!connected || message.Length > 6 * 1024 * 1024) return;
+            if (!connected || message.Length > 8 * 1024 * 1024) return;
             Interlocked.Exchange(ref latestPreview, encoding.GetBytes(message + "\n"));
         }
 

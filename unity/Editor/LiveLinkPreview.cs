@@ -17,6 +17,7 @@ namespace BlenderUnityLive.Editor
         const double IdleInterval = .25;
         const double ActiveWindow = 1.0;
         static bool enabled, reading, preferAsync;
+        static bool allowMsaa = true;
         static int generation;
         static int width = 640;
         static int targetFps = 24;
@@ -102,7 +103,17 @@ namespace BlenderUnityLive.Editor
                 nextFrame = now + (now < activeUntil ? 1.0 / targetFps : IdleInterval);
                 int height = Mathf.Clamp(Mathf.RoundToInt(width / Mathf.Max(.1f, aspect)), 128, 1080);
                 PrepareTarget(width, height);
-                Render(camera, target);
+                try
+                {
+                    Render(camera, target);
+                }
+                catch when (target.antiAliasing > 1)
+                {
+                    allowMsaa = false;
+                    ReleaseTargets();
+                    PrepareTarget(width, height);
+                    Render(camera, target);
+                }
                 RenderTexture source = target;
                 if (resolvedTarget != null)
                 {
@@ -236,9 +247,11 @@ namespace BlenderUnityLive.Editor
                 sRGB = true,
                 useMipMap = false,
                 autoGenerateMips = false,
-                msaaSamples = 4
+                msaaSamples = allowMsaa ? 4 : 1
             };
-            desc.msaaSamples = Math.Max(1, Math.Min(4, SystemInfo.GetRenderTextureSupportedMSAASampleCount(desc)));
+            desc.msaaSamples = allowMsaa
+                ? Math.Max(1, Math.Min(4, SystemInfo.GetRenderTextureSupportedMSAASampleCount(desc)))
+                : 1;
             target = new RenderTexture(desc)
             {
                 name = "Blender Unity Live Preview",

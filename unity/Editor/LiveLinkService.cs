@@ -31,6 +31,7 @@ namespace BlenderUnityLive.Editor
         static string currentSourceScene;
         static string rejectedScene;
         static string confirmedScene;
+        static bool suppressSceneAutoConnect;
         static double nextListen;
         static double nextTick;
         static double nextSave;
@@ -81,8 +82,23 @@ namespace BlenderUnityLive.Editor
         static LiveLinkRoot GetPrefabRoot(PrefabStage stage)
             => stage != null && stage.prefabContentsRoot != null ? stage.prefabContentsRoot.GetComponent<LiveLinkRoot>() : null;
 
+        static bool HasSceneRoot()
+        {
+            Scene scene = SceneManager.GetActiveScene();
+            if (!scene.IsValid() || !scene.isLoaded) return false;
+            foreach (GameObject go in scene.GetRootGameObjects())
+                foreach (LiveLinkRoot root in go.GetComponentsInChildren<LiveLinkRoot>(true))
+                    if (!PrefabUtility.IsPartOfPrefabInstance(root)) return true;
+            return false;
+        }
+
+        internal static bool IsSceneAutoConnectSuppressed => !IsInPrefabMode && suppressSceneAutoConnect && !HasSceneRoot();
+
         static bool CanListenInCurrentContext()
-            => PrefabStageUtility.GetCurrentPrefabStage() == null || IsPrefabLinked;
+        {
+            if (PrefabStageUtility.GetCurrentPrefabStage() != null) return IsPrefabLinked;
+            return !suppressSceneAutoConnect || HasSceneRoot();
+        }
 
         static Scene TargetScene()
         {
@@ -115,9 +131,11 @@ namespace BlenderUnityLive.Editor
             AssemblyReloadEvents.beforeAssemblyReload += BeforeReload;
             EditorApplication.playModeStateChanged += PlayModeChanged;
             EditorSceneManager.activeSceneChangedInEditMode += ActiveSceneChanged;
+            EditorSceneManager.sceneSaved += OnSceneSaved;
             PrefabStage.prefabStageOpened += OnPrefabStageOpened;
             PrefabStage.prefabStageClosing += OnPrefabStageClosing;
             PrefabStage.prefabSaving += OnPrefabSaving;
+            PrefabStage.prefabSaved += OnPrefabSaved;
             EditorApplication.delayCall += () =>
             {
                 if (transport == null && wantsRunning && !EditorApplication.isPlayingOrWillChangePlaymode && CanListenInCurrentContext()) Listen();
@@ -135,6 +153,19 @@ namespace BlenderUnityLive.Editor
             EditorSceneManager.MarkSceneDirty(scene);
         }
 
+        static void EnsureUniquePrefabLinkId(PrefabStage stage, LiveLinkRoot root)
+        {
+            EnsureLinkId(root, stage.scene);
+            LiveLinkAssetStore.ContainerHandle existing = LiveLinkAssetStore.FindExistingContainer(root.linkId);
+            if (existing != null && LiveLinkAssetStore.HasDirectExternalReference(existing.AssetPath, stage.assetPath))
+            {
+                root.linkId = Guid.NewGuid().ToString("N");
+                root.sourceSceneId = "";
+                EditorUtility.SetDirty(root);
+                EditorSceneManager.MarkSceneDirty(stage.scene);
+            }
+        }
+
         public static LiveLinkRoot GetOrCreateRoot()
         {
             PrefabStage stage = PrefabStageUtility.GetCurrentPrefabStage();
@@ -143,7 +174,7 @@ namespace BlenderUnityLive.Editor
                 LiveLinkRoot prefabRoot = GetPrefabRoot(stage);
                 if (prefabRoot == null) throw new InvalidOperationException("Ce prefab n'est pas lié à Blender.");
                 Root = prefabRoot;
-                EnsureLinkId(Root, stage.scene);
+                EnsureUniquePrefabLinkId(stage, Root);
                 return Root;
             }
 
@@ -185,6 +216,7 @@ namespace BlenderUnityLive.Editor
             port = requestedPort;
             interval = Mathf.Clamp(requestedInterval, .05f, 2f);
             wantsRunning = true;
+            suppressSceneAutoConnect = false;
             SessionState.SetBool(ResumeKey, true);
             SessionState.SetInt(ResumeKey + ".Port", port);
             SessionState.SetFloat(ResumeKey + ".Interval", interval);
@@ -255,10 +287,28 @@ namespace BlenderUnityLive.Editor
         static void ActiveSceneChanged(Scene previous, Scene current)
         {
             ResetContextForTargetChange();
+            if (HasSceneRoot()) suppressSceneAutoConnect = false;
             if (wantsRunning && !EditorApplication.isPlayingOrWillChangePlaymode && CanListenInCurrentContext()) Listen();
         }
 
         static void OnPrefabSaving(GameObject _) => LiveLinkCodec.SaveAssets();
+
+        static void OnPrefabSaved(GameObject savedRoot)
+        {
+            if (IsBusy || savedRoot == null || !savedRoot.TryGetComponent<LiveLinkRoot>(out var root)) return;
+            if (LiveLinkAssetStore.PruneUnusedSubAssets(root) > 0) LiveLinkCodec.SaveAssets();
+        }
+
+        static void OnSceneSaved(Scene scene)
+        {
+            if (IsBusy || !scene.IsValid() || !scene.isLoaded) return;
+            bool pruned = false;
+            foreach (GameObject go in scene.GetRootGameObjects())
+                foreach (LiveLinkRoot root in go.GetComponentsInChildren<LiveLinkRoot>(true))
+                    if (!PrefabUtility.IsPartOfPrefabInstance(root) && LiveLinkAssetStore.PruneUnusedSubAssets(root) > 0)
+                        pruned = true;
+            if (pruned) LiveLinkCodec.SaveAssets();
+        }
 
         static void OnPrefabStageOpened(PrefabStage _)
         {
@@ -268,6 +318,7 @@ namespace BlenderUnityLive.Editor
 
         static void OnPrefabStageClosing(PrefabStage _)
         {
+            suppressSceneAutoConnect = true;
             ResetContextForTargetChange();
             EditorApplication.delayCall += ResumeAfterStageChange;
         }
@@ -286,12 +337,28 @@ namespace BlenderUnityLive.Editor
             if (stage == null || stage.prefabContentsRoot == null)
                 throw new InvalidOperationException("Ouvrir un prefab en mode édition avant de le lier.");
 
+            if (!string.IsNullOrEmpty(stage.assetPath) && !stage.assetPath.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Impossible de lier un prefab en lecture seule hors du dossier Assets.");
+
+            UnityEngine.Object mainAsset = !string.IsNullOrEmpty(stage.assetPath) ? AssetDatabase.LoadMainAssetAtPath(stage.assetPath) : null;
+            if (PrefabUtility.IsPartOfVariantPrefab(stage.prefabContentsRoot) ||
+                (mainAsset != null && PrefabUtility.GetPrefabAssetType(mainAsset) == PrefabAssetType.Variant))
+                throw new InvalidOperationException("Les Prefab Variants ne peuvent pas être liés directement. Ouvrir le prefab de base.");
+
             if (!IsCanonicalTransform(stage.prefabContentsRoot.transform))
                 throw new InvalidOperationException("La racine du prefab doit avoir position 0, rotation 0, échelle 1 pour être liée à Blender.");
 
+            if (stage.prefabContentsRoot.GetComponent<LiveLinkRoot>() == null &&
+                stage.prefabContentsRoot.TryGetComponent<MeshFilter>(out _) &&
+                stage.prefabContentsRoot.transform.childCount == 0 &&
+                !EditorUtility.DisplayDialog("Lier ce Prefab à Blender",
+                    "La racine de ce prefab contient déjà un MeshFilter. Les objets synchronisés depuis Blender seront ajoutés comme enfants de cette racine.\n\nContinuer ?",
+                    "Lier", "Annuler"))
+                return;
+
             LiveLinkRoot root = stage.prefabContentsRoot.GetComponent<LiveLinkRoot>();
             if (root == null) root = Undo.AddComponent<LiveLinkRoot>(stage.prefabContentsRoot);
-            EnsureLinkId(root, stage.scene);
+            EnsureUniquePrefabLinkId(stage, root);
 
             wantsRunning = true;
             SessionState.SetBool(ResumeKey, true);
@@ -501,7 +568,6 @@ namespace BlenderUnityLive.Editor
                         received = message.sequence;
                         HasSnapshot = hasHistory = true;
                         SendAck();
-                        if (Root != null) LiveLinkAssetStore.PruneUnusedSubAssets(Root);
                         LiveLinkPreview.NotifyActivity();
                         continue;
                     }
@@ -743,15 +809,12 @@ namespace BlenderUnityLive.Editor
         static void AdvanceImport()
         {
             if (!import.Step()) return;
-            bool shouldPrune = streaming == null && (importingMessage.full || (importingMessage.deleted?.Length ?? 0) > 0 ||
-                (importingMessage.objects != null && importingMessage.objects.Any(r => r.mesh != null || r.materials != null)));
             foreach (string id in importingMessage.deleted ?? Array.Empty<string>()) baseline.Remove(id);
             received = importingMessage.sequence;
             EndImport();
             HasSnapshot = streaming == null;
             hasHistory = true;
             SendAck();
-            if (shouldPrune && Root != null) LiveLinkAssetStore.PruneUnusedSubAssets(Root);
             LiveLinkPreview.NotifyActivity();
             LastError = "";
             SceneView.RepaintAll();

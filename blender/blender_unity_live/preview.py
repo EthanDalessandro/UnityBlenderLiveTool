@@ -47,6 +47,7 @@ def ensure_preview_image():
 
 
 def cleanup_stream_image():
+    preview.invalidate_texture()
     image = bpy.data.images.get(PREVIEW_STREAM_IMAGE_NAME)
     if image is not None:
         bpy.data.images.remove(image)
@@ -142,10 +143,39 @@ class CameraPreview:
             bpy.types.SpaceImageEditor.draw_handler_remove(self.image_handle, "WINDOW")
             self.image_handle = None
 
+    def invalidate_texture(self):
+        self.texture = None
+        if self.pending is not None and self.pending[0] == "jpg_ready":
+            self.pending = None
+
     def receive(self, scene, message):
         self.subscribe(scene)
-        self.pending = decode_frame(message)
+        decoded = decode_frame(message)
+        if decoded[0] == "jpg":
+            _, width, height, payload = decoded
+            try:
+                self._stage_jpg_image(payload)
+                self.pending = ("jpg_ready", width, height, None)
+                self.status = ""
+            except (ValueError, TypeError, RuntimeError) as error:
+                self.pending = None
+                self.status = "Affichage Unity : " + str(error)
+            return
+        self.pending = decoded
         self.status = ""
+
+    def _stage_jpg_image(self, payload):
+        image = bpy.data.images.get(PREVIEW_STREAM_IMAGE_NAME)
+        if image is None:
+            image = bpy.data.images.new(PREVIEW_STREAM_IMAGE_NAME, width=2, height=2, alpha=False)
+        image.use_fake_user = False
+        image.pack(data=payload, data_len=len(payload))
+        image.source = "FILE"
+        try:
+            image.colorspace_settings.name = "Non-Color"
+        except (TypeError, ValueError):
+            pass
+        image.reload()
 
     def _upload_pending(self):
         if self.pending is None:
@@ -153,19 +183,11 @@ class CameraPreview:
         import gpu
         fmt, width, height, payload = self.pending
         self.pending = None
-        if fmt == "jpg":
+        if fmt == "jpg_ready":
             try:
                 image = bpy.data.images.get(PREVIEW_STREAM_IMAGE_NAME)
                 if image is None:
-                    image = bpy.data.images.new(PREVIEW_STREAM_IMAGE_NAME, width=2, height=2, alpha=False)
-                image.use_fake_user = False
-                image.pack(data=payload, data_len=len(payload))
-                image.source = "FILE"
-                try:
-                    image.colorspace_settings.name = "Non-Color"
-                except (TypeError, ValueError):
-                    pass
-                image.reload()
+                    return
                 self.texture = gpu.texture.from_image(image)
                 self.size = width, height
             except (ValueError, TypeError, RuntimeError) as error:

@@ -192,7 +192,7 @@ namespace BlenderUnityLive.Editor
                 return 0;
 
             ContainerHandle handle = FindExistingContainer(root.linkId);
-            if (handle == null || handle.MainAsset == null) return 0;
+            if (handle == null || handle.MainAsset == null || HasDirectExternalReference(handle.AssetPath)) return 0;
 
             HashSet<Object> used = CollectUsedAssetsInLoadedScenes();
             int removed = 0;
@@ -528,17 +528,19 @@ namespace BlenderUnityLive.Editor
             return result;
         }
 
-        static HashSet<string> CollectExternalDependencies()
+        static List<string> CollectExternalCandidatePaths(string extraExcludedPath = null)
         {
-            var loadedScenePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < SceneManager.sceneCount; i++)
             {
                 Scene scene = SceneManager.GetSceneAt(i);
-                if (!string.IsNullOrEmpty(scene.path)) loadedScenePaths.Add(scene.path);
+                if (!string.IsNullOrEmpty(scene.path)) excluded.Add(scene.path);
             }
             PrefabStage stage = PrefabStageUtility.GetCurrentPrefabStage();
             if (stage != null && !string.IsNullOrEmpty(stage.assetPath))
-                loadedScenePaths.Add(stage.assetPath);
+                excluded.Add(stage.assetPath);
+            if (!string.IsNullOrEmpty(extraExcludedPath))
+                excluded.Add(extraExcludedPath);
 
             string dataPrefix = LiveLinkCodec.DataFolder + "/";
             var candidates = new List<string>();
@@ -546,13 +548,30 @@ namespace BlenderUnityLive.Editor
             {
                 if (!path.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase)) continue;
                 if (path.StartsWith(dataPrefix, StringComparison.OrdinalIgnoreCase)) continue;
-                if (loadedScenePaths.Contains(path)) continue;
+                if (excluded.Contains(path)) continue;
                 if (ReferenceExtensions.Contains(Path.GetExtension(path))) candidates.Add(path);
             }
+            return candidates;
+        }
 
+        internal static bool HasDirectExternalReference(string assetPath, string extraExcludedPath = null)
+        {
+            if (string.IsNullOrEmpty(assetPath)) return false;
+            List<string> candidates = CollectExternalCandidatePaths(extraExcludedPath);
+            if (candidates.Count == 0) return false;
+            foreach (string dep in AssetDatabase.GetDependencies(candidates.ToArray(), false))
+                if (string.Equals(dep, assetPath, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            return false;
+        }
+
+        static HashSet<string> CollectExternalDependencies()
+        {
             var external = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            List<string> candidates = CollectExternalCandidatePaths();
             if (candidates.Count == 0) return external;
 
+            string dataPrefix = LiveLinkCodec.DataFolder + "/";
             foreach (string dep in AssetDatabase.GetDependencies(candidates.ToArray(), true))
                 if (dep.StartsWith(dataPrefix, StringComparison.OrdinalIgnoreCase))
                     external.Add(dep);

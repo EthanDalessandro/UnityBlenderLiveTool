@@ -77,7 +77,9 @@ namespace BlenderUnityLive.Editor
                     if (GUILayout.Button("Mettre le lien en pause")) LiveLinkService.Stop();
                 }
                 else if (GUILayout.Button("Reprendre le lien")) LiveLinkService.Start(port, interval);
-                string state = !LiveLinkService.IsRunning ? "En pause" : LiveLinkService.CanReplaceLink ? "Liaison suspendue"
+                string state = !LiveLinkService.IsRunning
+                    ? (LiveLinkService.IsSceneAutoConnectSuppressed ? "En pause (scène non liée)" : "En pause")
+                    : LiveLinkService.CanReplaceLink ? "Liaison suspendue"
                     : LiveLinkService.IsStreaming ? "Import progressif…" : LiveLinkService.IsImporting ? "Import dans la scène Unity…" : !LiveLinkService.IsConnected ? "En attente de Blender…"
                     : !LiveLinkService.HasSnapshot ? "Réception de la scène initiale…" : LiveLinkService.IsSending ? "Synchronisation…" : "Synchronisé";
                 EditorGUILayout.Space();

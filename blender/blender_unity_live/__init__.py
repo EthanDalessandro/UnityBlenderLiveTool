@@ -1042,6 +1042,7 @@ def _depsgraph_changed(scene, depsgraph):
 def _undo_changed(*_args):
     global _all_geometry_dirty
     _all_geometry_dirty = True
+    preview.invalidate_texture()
 
 
 @persistent
