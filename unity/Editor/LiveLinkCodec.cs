@@ -14,7 +14,7 @@ namespace BlenderUnityLive.Editor
     {
         internal const string DataFolder = "Assets/BlenderUnityLiveData";
         static readonly Quaternion ComponentRotation = Quaternion.Euler(90, 0, 0);
-        public static bool AssetsDirty { get; private set; }
+        public static bool AssetsDirty => LiveLinkAssetStore.HasDirtyContainers;
 
         public static Dictionary<string, LiveLinkObject> Discover(LiveLinkRoot root)
         {
@@ -194,7 +194,7 @@ namespace BlenderUnityLive.Editor
             const int OperationsPerTick = 96;
             const double BudgetMilliseconds = 10;
             readonly IEnumerator<int> operations;
-            readonly string assetFolder;
+            readonly LiveLinkAssetStore.ContainerHandle container;
             readonly LiveLinkRoot root;
             readonly Action<ObjectRecord, LiveLinkObject> applied;
             readonly Action beginAssetBatch;
@@ -216,7 +216,7 @@ namespace BlenderUnityLive.Editor
                     if (progressive == null) throw new ArgumentException("Hiérarchie progressive absente.");
                     var geometry = message.objects ?? Array.Empty<ObjectRecord>();
                     ValidateGeometryBatch(geometry, progressive);
-                    assetFolder = EnsureFolder(root);
+                    container = LiveLinkAssetStore.EnsureContainer(root);
                     Total = geometry.Length;
                     operations = UpdateGeometry(geometry, progressive).GetEnumerator();
                     return;
@@ -232,7 +232,7 @@ namespace BlenderUnityLive.Editor
                         if (!retained.Contains(id)) removals.Add(id);
                 }
                 if (incoming.Any(record => record.kind == "MESH" && (record.mesh != null || record.materials?.Length > 0)))
-                    assetFolder = EnsureFolder(root);
+                    container = LiveLinkAssetStore.EnsureContainer(root);
                 Total = incoming.Length + removals.Count;
                 operations = UpdateScene(markers, incoming, removals).GetEnumerator();
             }
@@ -243,12 +243,12 @@ namespace BlenderUnityLive.Editor
                 {
                     if (!state.Meshes.TryGetValue(record.meshRef, out Mesh mesh))
                     {
-                        mesh = ImportMesh(assetFolder, record.meshRef, record.mesh, beginAssetBatch, shared: true);
+                        mesh = ImportMesh(container, record.meshRef, record.mesh, beginAssetBatch, shared: true);
                         state.Meshes.Add(record.meshRef, mesh);
                     }
                     if (!state.Palettes.TryGetValue(record.materialRef, out var materials))
                     {
-                        materials = ImportMaterials(assetFolder, record.materialRef, record.materials, beginAssetBatch, shared: true);
+                        materials = ImportMaterials(container, record.materialRef, record.materials, beginAssetBatch, shared: true);
                         state.Palettes.Add(record.materialRef, materials);
                     }
                     LiveLinkObject marker = state.Targets[record.id];
@@ -312,6 +312,7 @@ namespace BlenderUnityLive.Editor
                 {
                     var batch = assetBatch;
                     assetBatch = null;
+                    if (batch != null) LiveLinkMeshCache.SuppressContainerImport(container?.AssetPath);
                     batch?.Dispose();
                 }
             }
@@ -390,7 +391,7 @@ namespace BlenderUnityLive.Editor
                         go.name = record.name;
                         EditorUtility.SetDirty(go);
                     }
-                    ApplyComponents(marker, record, assetFolder, beginAssetBatch, markSceneChanged);
+                    ApplyComponents(marker, record, container, beginAssetBatch, markSceneChanged);
                     if (go.activeSelf != record.visible)
                     {
                         MarkSceneChanged();
@@ -426,7 +427,7 @@ namespace BlenderUnityLive.Editor
         static Vector3 V3(float[] a) => new Vector3(a[0], a[1], a[2]);
         static Color Col(float[] a) => new Color(a[0], a[1], a[2], a.Length > 3 ? a[3] : 1);
 
-        static void ApplyComponents(LiveLinkObject marker, ObjectRecord record, string assetFolder, Action beginAssetBatch, Action markChanged)
+        static void ApplyComponents(LiveLinkObject marker, ObjectRecord record, LiveLinkAssetStore.ContainerHandle container, Action beginAssetBatch, Action markChanged)
         {
             GameObject go = marker.gameObject;
             if (record.kind != "MESH")
@@ -446,8 +447,8 @@ namespace BlenderUnityLive.Editor
                 if (filter == null) { markChanged(); filter = go.AddComponent<MeshFilter>(); }
                 MeshRenderer renderer = go.GetComponent<MeshRenderer>();
                 if (renderer == null) { markChanged(); renderer = go.AddComponent<MeshRenderer>(); }
-                Mesh mesh = record.mesh != null ? ImportMesh(assetFolder, record.id, record.mesh, beginAssetBatch) : null;
-                var materials = record.materials != null ? ImportMaterials(assetFolder, record.id, record.materials, beginAssetBatch) : null;
+                Mesh mesh = record.mesh != null ? ImportMesh(container, record.id, record.mesh, beginAssetBatch) : null;
+                var materials = record.materials != null ? ImportMaterials(container, record.id, record.materials, beginAssetBatch) : null;
                 ApplyMeshReferences(filter, renderer, mesh, materials, markChanged);
             }
             else if (record.kind == "CAMERA")
@@ -512,22 +513,13 @@ namespace BlenderUnityLive.Editor
             Object.DestroyImmediate(component);
         }
 
-        static string EnsureFolder(LiveLinkRoot root)
+        static Mesh ImportMesh(LiveLinkAssetStore.ContainerHandle container, string id, MeshRecord record, Action beginAssetBatch, bool shared = false)
         {
-            if (!AssetDatabase.IsValidFolder(DataFolder)) AssetDatabase.CreateFolder("Assets", "BlenderUnityLiveData");
-            string id = Guid.Parse(root.linkId).ToString("N");
-            string folder = DataFolder + "/" + id;
-            if (!AssetDatabase.IsValidFolder(folder)) AssetDatabase.CreateFolder(DataFolder, id);
-            return folder;
-        }
-
-        static Mesh ImportMesh(string folder, string id, MeshRecord record, Action beginAssetBatch, bool shared = false)
-        {
-            string path = folder + "/" + Guid.Parse(id).ToString("N") + (shared ? "_shared_mesh.asset" : "_mesh.asset");
-            Mesh mesh = AssetDatabase.LoadAssetAtPath<Mesh>(path);
+            string key = Guid.Parse(id).ToString("N") + (shared ? "_shared_mesh" : "_mesh");
+            Mesh mesh = LiveLinkAssetStore.FindMesh(container, key);
             bool create = mesh == null;
             if (!create && LiveLinkMeshCache.ReuseIfUnchanged(mesh, record)) return mesh;
-            if (create) mesh = new Mesh { name = System.IO.Path.GetFileNameWithoutExtension(path) };
+            if (create) mesh = new Mesh { name = key };
             mesh.Clear();
             int count = record.vertices.Length / 3;
             mesh.indexFormat = count > 65535 ? IndexFormat.UInt32 : IndexFormat.UInt16;
@@ -552,39 +544,32 @@ namespace BlenderUnityLive.Editor
             mesh.RecalculateBounds();
             if (record.uv != null && record.uv.Length > 0 && mesh.subMeshCount > 0) mesh.RecalculateTangents();
             if (create)
-            {
-                beginAssetBatch();
-                AssetDatabase.CreateAsset(mesh, path);
-            }
+                LiveLinkAssetStore.AddMesh(container, mesh, beginAssetBatch);
             else
-            {
-                EditorUtility.SetDirty(mesh);
-                AssetsDirty = true;
-            }
+                LiveLinkAssetStore.MarkDirty(container, mesh);
             LiveLinkMeshCache.PrimeFromImport(mesh, record);
             return mesh;
         }
 
-        static Material[] ImportMaterials(string folder, string id, MaterialRecord[] records, Action beginAssetBatch, bool shared = false)
+        static Material[] ImportMaterials(LiveLinkAssetStore.ContainerHandle container, string id, MaterialRecord[] records, Action beginAssetBatch, bool shared = false)
         {
             var result = new Material[records.Length];
             if (records.Length == 0) return result;
             Shader shader = null;
-            string assetPrefix = folder + "/" + Guid.Parse(id).ToString("N") + (shared ? "_shared_material_" : "_material_");
+            string keyPrefix = Guid.Parse(id).ToString("N") + (shared ? "_shared_material_" : "_material_");
             for (int i = 0; i < records.Length; i++)
             {
-                string path = assetPrefix + i + ".mat";
-                Material material = AssetDatabase.LoadAssetAtPath<Material>(path);
-                string assetName = System.IO.Path.GetFileNameWithoutExtension(path);
+                string key = keyPrefix + i;
+                Material material = LiveLinkAssetStore.FindMaterial(container, key);
                 bool create = material == null;
                 if (create)
                 {
                     if (shader == null) shader = ImportShader();
-                    material = new Material(shader) { name = assetName };
+                    material = new Material(shader) { name = key };
                 }
                 MaterialRecord record = records[i];
-                bool changed = material.name != assetName;
-                if (changed) material.name = assetName;
+                bool changed = material.name != key;
+                if (changed) material.name = key;
                 string sourceName = record.name ?? "Material";
                 if (material.GetTag("BlenderUnityLive.SourceName", false, "") != sourceName)
                 {
@@ -598,15 +583,9 @@ namespace BlenderUnityLive.Editor
                 changed |= SetFloatIfChanged(material, "_Smoothness", 1 - record.roughness);
                 changed |= SetFloatIfChanged(material, "_Glossiness", 1 - record.roughness);
                 if (create)
-                {
-                    beginAssetBatch();
-                    AssetDatabase.CreateAsset(material, path);
-                }
+                    LiveLinkAssetStore.AddMaterial(container, material, beginAssetBatch);
                 else if (changed)
-                {
-                    EditorUtility.SetDirty(material);
-                    AssetsDirty = true;
-                }
+                    LiveLinkAssetStore.MarkDirty(container, material);
                 result[i] = material;
             }
             return result;
@@ -636,12 +615,7 @@ namespace BlenderUnityLive.Editor
             return true;
         }
 
-        public static void SaveAssets()
-        {
-            if (!AssetsDirty) return;
-            AssetDatabase.SaveAssets();
-            AssetsDirty = false;
-        }
+        public static void SaveAssets() => LiveLinkAssetStore.SaveDirty();
 
         static bool Finite(float value) => !float.IsNaN(value) && !float.IsInfinity(value) && Math.Abs(value) <= 1e12f;
         static void Floats(float[] array, int expected, string field, bool optional = false)

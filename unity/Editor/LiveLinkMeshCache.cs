@@ -58,6 +58,7 @@ namespace BlenderUnityLive.Editor
         static int cursor;
         static double nextPrune;
         static bool pausedForImport;
+        static readonly HashSet<string> SuppressedImportPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         static readonly MeshRecord Empty = new MeshRecord
         {
             vertices = Array.Empty<float>(), normals = Array.Empty<float>(), uv = Array.Empty<float>(), submeshes = Array.Empty<SubmeshRecord>()
@@ -92,10 +93,16 @@ namespace BlenderUnityLive.Editor
             foreach (Entry entry in Ring) { entry.Immediate = true; entry.Scheduled = false; entry.Error = null; entry.NextVerify = 0; }
         }
 
+        internal static void SuppressContainerImport(string assetPath)
+        {
+            if (!string.IsNullOrEmpty(assetPath)) SuppressedImportPaths.Add(assetPath);
+        }
+
         public static void Clear()
         {
             Entries.Clear(); Ring.Clear(); cursor = 0;
             pausedForImport = false;
+            SuppressedImportPaths.Clear();
             // Release scratch buffers belonging to deleted or previously huge meshes.
             vertices = new List<Vector3>(); normals = new List<Vector3>(); uv = new List<Vector2>(); triangles = new List<int>();
         }
@@ -122,11 +129,18 @@ namespace BlenderUnityLive.Editor
 
         internal static void AssetsChanged(string[] imported, string[] deleted, string[] moved, string[] movedFrom)
         {
-            if (Entries.Count == 0) return;
-            var paths = new HashSet<string>(imported, StringComparer.Ordinal);
+            if (Entries.Count == 0)
+            {
+                SuppressedImportPaths.Clear();
+                return;
+            }
+            var paths = new HashSet<string>(imported, StringComparer.OrdinalIgnoreCase);
             paths.UnionWith(deleted); paths.UnionWith(moved); paths.UnionWith(movedFrom);
+            HashSet<string> consumed = null;
             foreach (Entry entry in Ring)
-                if (entry.Mesh != null && paths.Contains(entry.AssetPath ?? ""))
+            {
+                string entryPath = entry.AssetPath ?? "";
+                if (entry.Mesh != null && paths.Contains(entryPath))
                 {
                     entry.AssetPath = AssetDatabase.GetAssetPath(entry.Mesh);
                     if (entry.ImportPrimed)
@@ -136,8 +150,17 @@ namespace BlenderUnityLive.Editor
                         entry.ImportPrimed = false;
                         Stamp(entry);
                     }
+                    else if (SuppressedImportPaths.Contains(entryPath))
+                    {
+                        consumed ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        consumed.Add(entryPath);
+                    }
                     else Schedule(entry);
                 }
+            }
+            if (consumed != null)
+                foreach (string path in consumed)
+                    SuppressedImportPaths.Remove(path);
         }
 
         internal static MeshRecord Get(Mesh mesh, string objectName, out string signature)

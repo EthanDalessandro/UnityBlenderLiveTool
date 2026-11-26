@@ -28,7 +28,7 @@ namespace BlenderUnityLive.Editor
         internal static void Configure(bool request, int requestedWidth)
         {
             if (!request) { Stop(); return; }
-            width = Mathf.Clamp(requestedWidth, 256, 640);
+            width = Mathf.Clamp(requestedWidth, 256, 1280);
             if (!enabled) preferAsync = SystemInfo.supportsAsyncGPUReadback;
             enabled = true;
             nextFrame = 0;
@@ -79,7 +79,7 @@ namespace BlenderUnityLive.Editor
                     nextFrame = now + 1;
                     return;
                 }
-                int height = Mathf.Clamp(Mathf.RoundToInt(width / Mathf.Max(.1f, camera.aspect)), 128, 480);
+                int height = Mathf.Clamp(Mathf.RoundToInt(width / Mathf.Max(.1f, camera.aspect)), 128, 960);
                 PrepareTarget(width, height);
                 Render(camera, target);
                 if (preferAsync)

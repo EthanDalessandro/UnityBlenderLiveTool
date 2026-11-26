@@ -21,11 +21,11 @@ from array import array
 
 import bpy
 from bpy.app.handlers import persistent
-from bpy.props import BoolProperty, IntProperty, PointerProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, IntProperty, PointerProperty, StringProperty
 from mathutils import Matrix, Quaternion
 
 from .protocol import Frames, MAX_FRAME, encode, encode_mesh
-from .preview import preview
+from .preview import configure_preview_area, find_preview_area, is_preview_area, preview, tag_preview_areas
 
 ID_KEY = "_bul_id"
 _bridge = None
@@ -287,6 +287,8 @@ class Bridge:
         self.sent = 0
         self.ui_dirty = True
         self.next_redraw = 0
+        self.preview_dirty = False
+        self.next_preview_redraw = 0
 
     @property
     def scene(self):
@@ -447,11 +449,18 @@ class Bridge:
                             if message["type"] == "preview":
                                 try:
                                     preview.receive(self.scene, message)
+                                    if preview.status:
+                                        preview.status = ""
+                                        self.ui_dirty = True
                                 except (ValueError, TypeError) as error:
                                     preview.status = str(error)
+                                    self.ui_dirty = True
                             else:
-                                preview.status = message["status"][:155]
-                            self.ui_dirty = True
+                                status = message["status"][:155]
+                                if preview.status != status:
+                                    preview.status = status
+                                    self.ui_dirty = True
+                            self.preview_dirty = True
                         continue
                     if message["type"] == "ack":
                         self.acknowledge(message["received"])
@@ -1050,13 +1059,20 @@ def _timer():
         print("[Blender Unity Live]", type(error).__name__, error)
         bridge.close("Erreur : " + str(error)[:160])
     now = time.monotonic()
+    active_scene = bridge.scene
+    if bridge.preview_dirty and now >= bridge.next_preview_redraw:
+        mode = active_scene.bul_settings.preview_mode if active_scene else "WINDOW"
+        tag_preview_areas(getattr(bpy.context, "window_manager", None), mode)
+        bridge.preview_dirty = False
+        bridge.next_preview_redraw = now + .08
     if bridge.ui_dirty and now >= bridge.next_redraw:
-        for area in bpy.context.screen.areas if bpy.context.screen else []:
-            if area.type == "VIEW_3D":
-                area.tag_redraw()
+        wm = getattr(bpy.context, "window_manager", None)
+        for window in wm.windows if wm else []:
+            for area in window.screen.areas if window.screen else []:
+                if area.type == "VIEW_3D":
+                    area.tag_redraw()
         bridge.ui_dirty = False
-        active_scene = bridge.scene
-        bridge.next_redraw = now + (.12 if active_scene and active_scene.bul_settings.unity_preview else .25)
+        bridge.next_redraw = now + .25
     return .02
 
 
@@ -1067,6 +1083,16 @@ def _stop():
         _bridge = None
 
 
+def _preview_mode_updated(_self, context):
+    wm = getattr(context, "window_manager", None)
+    if not wm:
+        return
+    for window in wm.windows:
+        for area in window.screen.areas if window.screen else []:
+            if area.type == "VIEW_3D" or is_preview_area(area):
+                area.tag_redraw()
+
+
 class BUL_Settings(bpy.types.PropertyGroup):
     port: IntProperty(name="Port local", default=9876, min=1024, max=65535)
     rate: IntProperty(name="Mises à jour / seconde", default=10, min=1, max=30)
@@ -1074,8 +1100,66 @@ class BUL_Settings(bpy.types.PropertyGroup):
     geometry_collection: PointerProperty(name="Collection modélisée", type=bpy.types.Collection,
         description="Limiter l’envoi des retouches de maillage à cette collection. Vide : toute la scène")
     unity_preview: BoolProperty(name="Aperçu caméra Unity", default=False,
-        description="Afficher le rendu de la caméra Unity dans la vue 3D")
-    preview_width: IntProperty(name="Largeur de l’aperçu", min=256, max=640, default=512)
+        description="Afficher le rendu de la caméra Unity dans Blender")
+    preview_mode: EnumProperty(
+        name="Mode d’aperçu",
+        items=[
+            ("WINDOW", "Vue dockée", "Afficher l’aperçu dans un éditeur Image Editor dockable ou une fenêtre séparée"),
+            ("VIEWPORT", "Incrustation Vue 3D", "Afficher l’aperçu en incrustation dans le coin de la Vue 3D"),
+        ],
+        default="WINDOW",
+        update=_preview_mode_updated,
+    )
+    preview_width: IntProperty(name="Largeur de l’aperçu", min=256, max=1280, default=512)
+
+
+class BUL_OT_open_preview_docked(bpy.types.Operator):
+    bl_idname = "bul.open_preview_docked"
+    bl_label = "Vue dockée"
+    bl_description = "Ouvrir l’aperçu Unity dans une zone dockable et redimensionnable"
+
+    def execute(self, context):
+        settings = context.scene.bul_settings
+        settings.unity_preview = True
+        settings.preview_mode = "WINDOW"
+        preview.subscribe(context.scene)
+        _, existing = find_preview_area(context.window_manager)
+        if existing is not None:
+            existing.tag_redraw()
+            return {"FINISHED"}
+        if context.area is None or context.screen is None:
+            return {"CANCELLED"}
+        before = set(context.screen.areas)
+        bpy.ops.screen.area_split(direction="VERTICAL", factor=0.35)
+        created = [area for area in context.screen.areas if area not in before]
+        if not created:
+            return {"CANCELLED"}
+        configure_preview_area(created[0])
+        return {"FINISHED"}
+
+
+class BUL_OT_open_preview_window(bpy.types.Operator):
+    bl_idname = "bul.open_preview_window"
+    bl_label = "Fenêtre séparée"
+    bl_description = "Ouvrir l’aperçu Unity dans une fenêtre Blender détachée"
+
+    def execute(self, context):
+        settings = context.scene.bul_settings
+        settings.unity_preview = True
+        settings.preview_mode = "WINDOW"
+        preview.subscribe(context.scene)
+        existing_win, existing_area = find_preview_area(context.window_manager)
+        if existing_area is not None and existing_win is not None and existing_win != context.window:
+            existing_area.tag_redraw()
+            return {"FINISHED"}
+        before = set(context.window_manager.windows)
+        bpy.ops.wm.window_new()
+        created = [win for win in context.window_manager.windows if win not in before]
+        if not created or created[0].screen is None or not created[0].screen.areas:
+            return {"CANCELLED"}
+        target = max(created[0].screen.areas, key=lambda area: area.width * area.height)
+        configure_preview_area(target)
+        return {"FINISHED"}
 
 
 class BUL_OT_start(bpy.types.Operator):
@@ -1130,16 +1214,30 @@ class BUL_PT_panel(bpy.types.Panel):
         layout.prop(settings, "geometry_collection")
         layout.prop(settings, "unity_preview")
         if settings.unity_preview:
+            layout.prop(settings, "preview_mode", text="Mode")
             layout.prop(settings, "preview_width")
+            if settings.preview_mode == "WINDOW":
+                row = layout.row(align=True)
+                row.operator("bul.open_preview_docked", icon="VIEW_CAMERA")
+                row.operator("bul.open_preview_window", icon="WINDOW")
             if preview.status:
                 layout.label(text=preview.status)
+        else:
+            layout.operator("bul.open_preview_docked", text="Ouvrir la vue Unity", icon="VIEW_CAMERA")
         if not _paused:
             layout.operator("bul.stop", icon="PAUSE")
         else:
             layout.operator("bul.start", icon="LINKED")
 
 
-_CLASSES = (BUL_Settings, BUL_OT_start, BUL_OT_stop, BUL_PT_panel)
+_CLASSES = (
+    BUL_Settings,
+    BUL_OT_start,
+    BUL_OT_stop,
+    BUL_OT_open_preview_docked,
+    BUL_OT_open_preview_window,
+    BUL_PT_panel,
+)
 
 
 def register():
@@ -1150,6 +1248,7 @@ def register():
     for cls in _CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.bul_settings = PointerProperty(type=BUL_Settings)
+    preview.ensure_editor_handler()
     bpy.app.timers.register(_timer, first_interval=.1, persistent=True)
     for handlers, callback in ((bpy.app.handlers.depsgraph_update_post, _depsgraph_changed),
                                (bpy.app.handlers.undo_post, _undo_changed),
@@ -1161,7 +1260,7 @@ def register():
 
 def unregister():
     _stop()
-    preview.clear()
+    preview.shutdown()
     if bpy.app.timers.is_registered(_timer):
         bpy.app.timers.unregister(_timer)
     _scene_ids.clear()
