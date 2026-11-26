@@ -316,7 +316,6 @@ namespace BlenderUnityLive.Editor
             int quality = jpegQuality;
             encoding = Task.Run(() =>
             {
-                FlipVerticalInPlace(rgba, w, h);
                 byte[] jpg = ImageConversion.EncodeArrayToJPG(rgba, GraphicsFormat.R8G8B8A8_UNorm, (uint)w, (uint)h, 0, quality);
                 if (jpg != null && jpg.Length > 0)
                 {
@@ -327,7 +326,6 @@ namespace BlenderUnityLive.Editor
                         frame = Convert.ToBase64String(jpg)
                     });
                 }
-                FlipVerticalInPlace(rgba, w, h);
                 using var bytes = new MemoryStream();
                 using (var deflate = new DeflateStream(bytes, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true))
                     deflate.Write(rgba, 0, rgba.Length);
@@ -338,20 +336,6 @@ namespace BlenderUnityLive.Editor
                     frame = Convert.ToBase64String(bytes.GetBuffer(), 0, checked((int)bytes.Length))
                 });
             });
-        }
-
-        static void FlipVerticalInPlace(byte[] rgba, int width, int height)
-        {
-            int rowBytes = width * 4;
-            var row = new byte[rowBytes];
-            for (int y = 0; y < height / 2; y++)
-            {
-                int topOffset = y * rowBytes;
-                int bottomOffset = (height - 1 - y) * rowBytes;
-                Buffer.BlockCopy(rgba, topOffset, row, 0, rowBytes);
-                Buffer.BlockCopy(rgba, bottomOffset, rgba, topOffset, rowBytes);
-                Buffer.BlockCopy(row, 0, rgba, bottomOffset, rowBytes);
-            }
         }
 
         static void Status(LocalTransport transport, string session, string text)
