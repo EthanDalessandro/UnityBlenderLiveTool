@@ -520,7 +520,7 @@ namespace BlenderUnityLive.Editor
                 // Finish applying the current message before processing further deltas or sending changes.
                 if (import != null)
                 {
-                    AdvanceImport();
+                    AdvanceImport(now);
                     return;
                 }
                 int handled = 0;
@@ -550,7 +550,8 @@ namespace BlenderUnityLive.Editor
                     if (!hello || message.session != remoteSession) throw new ArgumentException("Session Blender incompatible.");
                     if (message.type == "preview_request")
                     {
-                        LiveLinkPreview.Configure(message.previewEnabled, message.previewWidth, message.previewFps, message.previewQuality);
+                        LiveLinkPreview.Configure(message.previewEnabled, message.previewWidth, message.previewFps,
+                            message.previewQuality, message.previewFormat == "rgba");
                         continue;
                     }
                     if (message.type == "ack") { AcceptAck(message.received); continue; }
@@ -568,9 +569,9 @@ namespace BlenderUnityLive.Editor
                         received = message.sequence;
                         HasSnapshot = hasHistory = true;
                         SendAck();
-                        LiveLinkPreview.NotifyActivity();
                         continue;
                     }
+                    Dictionary<string, LiveLinkObject> markers = null;
                     if (message.phase == "layout")
                     {
                         if (streaming != null || !message.full || message.meshTotal < 0 ||
@@ -587,16 +588,20 @@ namespace BlenderUnityLive.Editor
                     {
                         if (message.phase != null || streaming != null || (!HasSnapshot && !message.full))
                             throw new ArgumentException("Attente d'une scène Blender complète.");
-                        if (!message.full && !PrepareChanges(message)) return;
+                        if (!message.full)
+                        {
+                            markers = LiveLinkCodec.Discover(Root);
+                            if (!PrepareChanges(message, markers)) return;
+                        }
                     }
-                    import = new LiveLinkCodec.ApplyWork(Root, message, RememberRemoteChange, streaming);
+                    import = new LiveLinkCodec.ApplyWork(Root, message, RememberRemoteChange, streaming, markers);
                     importingMessage = message;
                     if (message.full)
                     {
                         baseline.Clear();
                         HasSnapshot = false;
                     }
-                    AdvanceImport();
+                    AdvanceImport(now);
                     return;
                 }
                 if (IsConnected && !HasSnapshot && rejectedScene == null && now - connectedAt > (IsStreaming ? 120 : 30))
@@ -606,12 +611,7 @@ namespace BlenderUnityLive.Editor
                     nextTick = now + interval;
                     SendChanges();
                 }
-                if (HasSnapshot && IsConnected && pending == null) LiveLinkPreview.Tick(transport, session);
-                if (now >= nextSave)
-                {
-                    nextSave = now + 2;
-                    LiveLinkCodec.SaveAssets();
-                }
+                RefreshPreviewAndAssets(now);
             }
             catch (Exception ex)
             {
@@ -703,9 +703,8 @@ namespace BlenderUnityLive.Editor
 
         static readonly string[] ModelFields = { "name", "kind", "parentId", "position", "rotation", "scale", "visible", "camera", "light", "mesh", "materials" };
 
-        static bool PrepareChanges(SyncMessage message)
+        static bool PrepareChanges(SyncMessage message, Dictionary<string, LiveLinkObject> markers)
         {
-            var markers = LiveLinkCodec.Discover(Root);
             foreach (var incoming in message.objects ?? Array.Empty<ObjectRecord>())
             {
                 if (!markers.TryGetValue(incoming.id, out var marker))
@@ -806,7 +805,7 @@ namespace BlenderUnityLive.Editor
             baseline[incoming.id] = current;
         }
 
-        static void AdvanceImport()
+        static void AdvanceImport(double now)
         {
             if (!import.Step()) return;
             foreach (string id in importingMessage.deleted ?? Array.Empty<string>()) baseline.Remove(id);
@@ -815,9 +814,19 @@ namespace BlenderUnityLive.Editor
             HasSnapshot = streaming == null;
             hasHistory = true;
             SendAck();
-            LiveLinkPreview.NotifyActivity();
             LastError = "";
             SceneView.RepaintAll();
+            if (HasSnapshot) RefreshPreviewAndAssets(now);
+        }
+
+        static void RefreshPreviewAndAssets(double now)
+        {
+            if (HasSnapshot && IsConnected) LiveLinkPreview.Tick(transport, session);
+            if (now >= nextSave)
+            {
+                nextSave = now + 2;
+                LiveLinkCodec.SaveAssets();
+            }
         }
 
         static void EndImport()
@@ -858,7 +867,6 @@ namespace BlenderUnityLive.Editor
                 pendingMessage = message;
                 sequence++;
                 transport.Send(pending);
-                LiveLinkPreview.NotifyActivity();
             }
             baseline = fresh;
         }

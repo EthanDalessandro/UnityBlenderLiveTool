@@ -10,6 +10,8 @@ from array import array
 PROTOCOL = 1
 MAX_FRAME = 64 * 1024 * 1024
 MAX_OBJECTS = 100000
+MAX_PREVIEW_WIDTH = 1920
+MAX_PREVIEW_HEIGHT = 1080
 
 
 def encode_mesh(mesh):
@@ -44,11 +46,22 @@ def encode(message):
 class Frames:
     def __init__(self):
         self.buffer = bytearray()
+        self.preview_header = None
+        self.preview_bytes = 0
 
     def feed(self, chunk):
         self.buffer.extend(chunk)
         messages = []
         while True:
+            if self.preview_header is not None:
+                size = self.preview_bytes
+                if len(self.buffer) < size:
+                    break
+                self.preview_header["frame"] = bytes(memoryview(self.buffer)[:size])
+                del self.buffer[:size]
+                messages.append(self.preview_header)
+                self.preview_header = None
+                continue
             end = self.buffer.find(b"\n")
             if end < 0:
                 if len(self.buffer) > MAX_FRAME:
@@ -62,12 +75,26 @@ class Frames:
                 continue
             message = json.loads(raw.decode("utf-8"), parse_constant=_invalid_number)
             validate(message)
-            messages.append(message)
+            if message["type"] == "preview" and message.get("previewFormat") == "rgba":
+                # The JSON header is followed by exactly width × height × 4 bytes.
+                self.preview_header = message
+                self.preview_bytes = message["previewWidth"] * message["previewHeight"] * 4
+            else:
+                messages.append(message)
         return messages
 
 
 def _invalid_number(value):
     raise ValueError("Nombre JSON invalide : " + value)
+
+
+def preview_size(message):
+    width = message.get("previewWidth")
+    height = message.get("previewHeight")
+    if (type(width) is not int or type(height) is not int or not 256 <= width <= MAX_PREVIEW_WIDTH
+            or not 128 <= height <= MAX_PREVIEW_HEIGHT):
+        raise ValueError("Dimensions de l’image Unity invalides")
+    return width, height
 
 
 def _numbers(values, count=None, multiple=None):
@@ -95,8 +122,12 @@ def validate(message):
             raise ValueError("Numéro de synchronisation invalide")
     if kind == "hello":
         return
-    if kind == "preview" and isinstance(message.get("frame"), str):
-        return
+    if kind == "preview":
+        if message.get("previewFormat") == "rgba" and "frame" not in message:
+            preview_size(message)
+            return
+        if message.get("previewFormat") != "rgba" and isinstance(message.get("frame"), str):
+            return
     if kind == "preview_status" and isinstance(message.get("status"), str):
         return
     if kind == "ack":

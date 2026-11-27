@@ -5,10 +5,10 @@ from array import array
 
 import bpy
 
+from .protocol import preview_size
+
 PREVIEW_IMAGE_NAME = "Unity Camera Preview"
 PREVIEW_STREAM_IMAGE_NAME = ".BUL_PreviewFrame"
-MAX_PREVIEW_WIDTH = 1920
-MAX_PREVIEW_HEIGHT = 1080
 MAX_PREVIEW_ENCODED = 8 * 1024 * 1024
 OVERLAY_HEADER_HEIGHT = 22
 OVERLAY_HANDLE_SIZE = 14
@@ -17,20 +17,20 @@ OVERLAY_MARGIN = 8
 
 
 def decode_frame(message):
-    width = message.get("previewWidth")
-    height = message.get("previewHeight")
+    width, height = preview_size(message)
     encoded = message.get("frame")
     fmt = message.get("previewFormat") or "deflate"
-    if (type(width) is not int or type(height) is not int or not 256 <= width <= MAX_PREVIEW_WIDTH
-            or not 128 <= height <= MAX_PREVIEW_HEIGHT or not isinstance(encoded, str)
-            or len(encoded) > MAX_PREVIEW_ENCODED or fmt not in {"jpg", "deflate"}):
+    size = width * height * 4
+    if fmt == "rgba" and isinstance(encoded, bytes) and len(encoded) == size:
+        return "rgba", width, height, encoded
+    if (not isinstance(encoded, str) or len(encoded) > MAX_PREVIEW_ENCODED
+            or fmt not in {"jpg", "deflate"}):
         raise ValueError("Image Unity invalide")
     raw = base64.b64decode(encoded, validate=True)
     if fmt == "jpg":
         if len(raw) < 4 or raw[:2] != b"\xff\xd8":
             raise ValueError("Image JPEG Unity invalide")
         return "jpg", width, height, raw
-    size = width * height * 4
     decoder = zlib.decompressobj(-zlib.MAX_WBITS)
     rgba = decoder.decompress(raw, size + 1)
     if len(rgba) != size or not decoder.eof or decoder.unused_data:
@@ -145,8 +145,7 @@ class CameraPreview:
 
     def invalidate_texture(self):
         self.texture = None
-        if self.pending is not None and self.pending[0] == "jpg_ready":
-            self.pending = None
+        self.pending = None
 
     def receive(self, scene, message):
         self.subscribe(scene)
@@ -194,14 +193,7 @@ class CameraPreview:
                 self.status = "Affichage Unity : " + str(error)
             return
 
-        try:
-            buffer = gpu.types.Buffer("UBYTE", len(payload), payload)
-            self.texture = gpu.types.GPUTexture((width, height), format="RGBA8", data=buffer)
-            self.size = width, height
-            return
-        except (ValueError, TypeError):
-            pass
-
+        # GPUTexture requires a FLOAT buffer even when the texture itself is RGBA8.
         try:
             import numpy as np
             pixels = np.frombuffer(payload, dtype=np.uint8).astype(np.float32)

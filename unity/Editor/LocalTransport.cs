@@ -31,7 +31,18 @@ namespace BlenderUnityLive.Editor
         const long MaxQueuedBytes = 128L * 1024 * 1024;
         readonly ConcurrentQueue<Incoming> incoming = new ConcurrentQueue<Incoming>();
         readonly ConcurrentQueue<byte[]> outgoing = new ConcurrentQueue<byte[]>();
-        byte[] latestPreview;
+        sealed class PreviewPacket
+        {
+            internal readonly byte[] Header, Pixels;
+
+            internal PreviewPacket(byte[] header, byte[] pixels)
+            {
+                Header = header;
+                Pixels = pixels;
+            }
+        }
+
+        PreviewPacket latestPreview;
         readonly object clientLock = new object();
         readonly UTF8Encoding encoding = new UTF8Encoding(false, true);
         TcpListener listener;
@@ -43,7 +54,6 @@ namespace BlenderUnityLive.Editor
         long outgoingBytes;
         internal volatile string Error;
         internal bool Connected => connected;
-        internal bool HasPendingSync => !outgoing.IsEmpty;
 
         internal void Start(int port)
         {
@@ -76,10 +86,10 @@ namespace BlenderUnityLive.Editor
             outgoing.Enqueue(bytes);
         }
 
-        internal void SendPreview(string message)
+        internal void SendPreview(string message, byte[] pixels = null)
         {
             if (!connected || message.Length > 8 * 1024 * 1024) return;
-            Interlocked.Exchange(ref latestPreview, encoding.GetBytes(message + "\n"));
+            Interlocked.Exchange(ref latestPreview, new PreviewPacket(encoding.GetBytes(message + "\n"), pixels));
         }
 
         internal void Disconnect()
@@ -146,8 +156,12 @@ namespace BlenderUnityLive.Editor
                             }
                             else
                             {
-                                var frameBytes = Interlocked.Exchange(ref latestPreview, null);
-                                if (frameBytes != null) stream.Write(frameBytes, 0, frameBytes.Length);
+                                var preview = Interlocked.Exchange(ref latestPreview, null);
+                                if (preview != null)
+                                {
+                                    stream.Write(preview.Header, 0, preview.Header.Length);
+                                    if (preview.Pixels != null) stream.Write(preview.Pixels, 0, preview.Pixels.Length);
+                                }
                             }
                             if (client.Client.Poll(1000, SelectMode.SelectRead))
                             {

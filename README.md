@@ -19,7 +19,7 @@ https://github.com/EthanDalessandro/UnityBlenderLiveTool.git?path=/unity
 *(En dev local : **Add package from disk…** → `unity/package.json`.)*
 
 ### Blender (`blender/blender_unity_live/`)
-- **Pour installer :** compresser `blender/blender_unity_live` en `.zip` (avec le dossier `blender_unity_live/` à la racine du zip), puis **Edit → Preferences → Add-ons → Install from Disk…**.
+- **Pour installer :** choisir `blender/blender_unity_live.zip` via **Edit → Preferences → Add-ons → Install from Disk…**. Pour reconstruire l’archive, compresser le dossier `blender/blender_unity_live/` en le gardant à la racine du ZIP.
 - **Pour développer en direct (Windows) :**
   ```cmd
   mklink /J "%APPDATA%\Blender Foundation\Blender\5.2\scripts\addons\blender_unity_live" "C:\Projets Unity\UnityBlenderLiveTool\blender\blender_unity_live"
@@ -28,7 +28,8 @@ https://github.com/EthanDalessandro/UnityBlenderLiveTool.git?path=/unity
 ## Utilisation
 
 - **Unity :** **Tools → Blender Unity Live** (port par défaut `9876`).
-- **Blender :** panneau latéral **N → Unity Live** (inclut une vue d'aperçu caméra Unity dockable/détachable ou en incrustation Vue 3D redimensionnable par les coins et déplaçable par la barre de titre, en JPEG + MSAA + FPS adaptatif jusqu'à `1920 px` / `30 FPS` ; suit la vue `Scene` active d'Unity par défaut, y compris en Mode Prefab, ou se verrouille sur la caméra choisie dans Unity).
+- **Blender :** panneau latéral **N → Unity Live**. L’aperçu en continu suit la vue `Scene` active d’Unity, y compris en Mode Prefab, ou la caméra choisie dans Unity. Il s’affiche dans une fenêtre dockable ou détachable, ou en incrustation redimensionnable et déplaçable dans la Vue 3D.
+- **Réglages de l’aperçu :** `640 px` et `30 FPS` ciblent une faible latence. Avec l’aperçu actif, les déplacements, rotations et changements d’échelle sont transmis pendant la manipulation. Le flux local utilise des pixels bruts aux résolutions modérées et passe en JPEG lorsque le débit serait trop élevé, jusqu’à `1920 px`. Le FPS réel dépend de la vitesse de rendu Unity.
 - **Mode Prefab Unity :** ouvrir un Prefab en édition (**Prefab Mode**) puis cliquer sur **Lier ce Prefab à Blender** dans **Tools → Blender Unity Live** ; `Ctrl+S` sauvegarde le Prefab et met à jour toutes ses instances.
 - Garder la racine liée (`LiveLinkRoot`) à la racine de la scène ou du Prefab Unity avec Position `(0, 0, 0)`, Rotation `(0, 0, 0)` et Scale `(1, 1, 1)`.
 

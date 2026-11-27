@@ -192,7 +192,7 @@ namespace BlenderUnityLive.Editor
             internal int Applied { get; private set; }
 
             internal ApplyWork(LiveLinkRoot root, SyncMessage message, Action<ObjectRecord, LiveLinkObject> applied,
-                ProgressiveState progressive = null)
+                ProgressiveState progressive, Dictionary<string, LiveLinkObject> markers)
             {
                 this.root = root;
                 this.applied = applied;
@@ -208,7 +208,7 @@ namespace BlenderUnityLive.Editor
                     operations = UpdateGeometry(geometry, progressive).GetEnumerator();
                     return;
                 }
-                var markers = Discover(root);
+                markers ??= Discover(root);
                 Validate(message, markers);
                 var incoming = message.objects ?? Array.Empty<ObjectRecord>();
                 var removals = new HashSet<string>(message.deleted ?? Array.Empty<string>());

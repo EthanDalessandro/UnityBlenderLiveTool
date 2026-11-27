@@ -14,61 +14,53 @@ namespace BlenderUnityLive.Editor
 {
     internal static class LiveLinkPreview
     {
-        const double IdleInterval = .25;
-        const double ActiveWindow = 1.0;
+        const long RawBytesPerSecond = 64L * 1024 * 1024;
+        const int SynchronousFps = 15;
         static bool enabled, reading, preferAsync;
+        static bool rawSupported;
         static bool allowMsaa = true;
         static int generation;
         static int width = 640;
-        static int targetFps = 24;
+        static int targetFps = 30;
         static int jpegQuality = 82;
         static double nextFrame;
-        static double activeUntil;
         static Camera fallbackCamera;
         static Camera sceneViewMirror;
         static RenderTexture target;
         static RenderTexture resolvedTarget;
         static Texture2D cpuTexture;
         static Task<string> encoding;
+        static int encodingGeneration;
         static string lastStatus;
-        static Vector3 lastCamPos;
-        static Quaternion lastCamRot;
-        static float lastCamFov;
-        static float lastCamOrthoSize;
-        static bool lastCamOrtho;
-        static bool hasLastCamPose;
 
         internal static Camera SelectedCamera { get; set; }
 
-        internal static void NotifyActivity() => activeUntil = EditorApplication.timeSinceStartup + ActiveWindow;
-
-        internal static void Configure(bool request, int requestedWidth, int requestedFps = 24, int requestedQuality = 82)
+        internal static void Configure(bool request, int requestedWidth, int requestedFps, int requestedQuality, bool supportsRaw)
         {
             if (!request) { Stop(); return; }
             width = Mathf.Clamp(requestedWidth, 256, 1920);
-            targetFps = Mathf.Clamp(requestedFps > 0 ? requestedFps : 24, 5, 30);
+            targetFps = Mathf.Clamp(requestedFps > 0 ? requestedFps : 30, 5, 30);
             jpegQuality = Mathf.Clamp(requestedQuality > 0 ? requestedQuality : 82, 40, 95);
+            rawSupported = supportsRaw;
             if (!enabled) preferAsync = SystemInfo.supportsAsyncGPUReadback;
             enabled = true;
+            generation++;
             nextFrame = 0;
             lastStatus = null;
-            NotifyActivity();
         }
 
         internal static void Stop()
         {
             enabled = false;
             generation++;
-            encoding = null;
             lastStatus = null;
             fallbackCamera = null;
-            hasLastCamPose = false;
             if (!reading) Release();
         }
 
         internal static void Tick(LocalTransport transport, string session)
         {
-            if (!enabled || reading || transport.HasPendingSync) return;
+            if (!enabled || reading) return;
             if (encoding != null)
             {
                 if (!encoding.IsCompleted) return;
@@ -76,10 +68,11 @@ namespace BlenderUnityLive.Editor
                 encoding = null;
                 if (completed.IsFaulted)
                 {
-                    Status(transport, session, "Compression de l’aperçu impossible.");
-                    return;
+                    if (encodingGeneration == generation)
+                        Status(transport, session, "Compression de l'aperçu impossible.");
+                    _ = completed.Exception;
                 }
-                transport.SendPreview(completed.Result);
+                else if (encodingGeneration == generation) transport.SendPreview(completed.Result);
             }
 
             double now = EditorApplication.timeSinceStartup;
@@ -99,8 +92,9 @@ namespace BlenderUnityLive.Editor
                     nextFrame = now + 1;
                     return;
                 }
-                TrackCameraMotion(camera);
-                nextFrame = now + (now < activeUntil ? 1.0 / targetFps : IdleInterval);
+                int fps = preferAsync ? targetFps : Math.Min(targetFps, SynchronousFps);
+                double interval = 1.0 / fps;
+                nextFrame = Math.Max(nextFrame + interval, now + interval * .5);
                 int height = Mathf.Clamp(Mathf.RoundToInt(width / Mathf.Max(.1f, aspect)), 128, 1080);
                 PrepareTarget(width, height);
                 try
@@ -139,43 +133,22 @@ namespace BlenderUnityLive.Editor
                             {
                                 preferAsync = false;
                                 Status(transport, session, "Lecture asynchrone indisponible. Aperçu ralenti.");
-                                try { ReadOnMainThread(session, source); }
+                                try { ReadOnMainThread(transport, session, source); }
                                 catch (Exception ex) { Status(transport, session, "Aperçu Unity : " + ex.Message); }
                                 return;
                             }
-                            StartEncoding(session, frameWidth, frameHeight, request.GetData<byte>().ToArray());
+                            SendPixels(transport, session, frameWidth, frameHeight, request.GetData<byte>().ToArray());
                         });
                     }
                     catch { reading = false; throw; }
                     EditorApplication.QueuePlayerLoopUpdate();
                 }
-                else ReadOnMainThread(session, source);
+                else ReadOnMainThread(transport, session, source);
             }
             catch (Exception ex)
             {
                 Status(transport, session, "Aperçu Unity : " + ex.Message);
                 nextFrame = now + 2;
-            }
-        }
-
-        static void TrackCameraMotion(Camera camera)
-        {
-            Vector3 pos = camera.transform.position;
-            Quaternion rot = camera.transform.rotation;
-            if (!hasLastCamPose ||
-                (pos - lastCamPos).sqrMagnitude > 1e-6f ||
-                Quaternion.Angle(rot, lastCamRot) > 0.05f ||
-                Mathf.Abs(camera.fieldOfView - lastCamFov) > 0.05f ||
-                camera.orthographic != lastCamOrtho ||
-                Mathf.Abs(camera.orthographicSize - lastCamOrthoSize) > 1e-4f)
-            {
-                lastCamPos = pos;
-                lastCamRot = rot;
-                lastCamFov = camera.fieldOfView;
-                lastCamOrtho = camera.orthographic;
-                lastCamOrthoSize = camera.orthographicSize;
-                hasLastCamPose = true;
-                NotifyActivity();
             }
         }
 
@@ -291,9 +264,9 @@ namespace BlenderUnityLive.Editor
             finally { camera.targetTexture = previous; }
         }
 
-        static void ReadOnMainThread(string session, RenderTexture source)
+        static void ReadOnMainThread(LocalTransport transport, string session, RenderTexture source)
         {
-            nextFrame = EditorApplication.timeSinceStartup + .5;
+            nextFrame = EditorApplication.timeSinceStartup + 1.0 / Math.Min(targetFps, SynchronousFps);
             if (cpuTexture == null || cpuTexture.width != source.width || cpuTexture.height != source.height)
             {
                 if (cpuTexture != null) Object.DestroyImmediate(cpuTexture);
@@ -305,15 +278,25 @@ namespace BlenderUnityLive.Editor
             {
                 RenderTexture.active = source;
                 cpuTexture.ReadPixels(new Rect(0, 0, source.width, source.height), 0, 0, false);
-                StartEncoding(session, source.width, source.height, cpuTexture.GetRawTextureData<byte>().ToArray());
+                SendPixels(transport, session, source.width, source.height, cpuTexture.GetRawTextureData<byte>().ToArray());
             }
             finally { RenderTexture.active = previous; }
         }
 
-        static void StartEncoding(string session, int w, int h, byte[] rgba)
+        static void SendPixels(LocalTransport transport, string session, int w, int h, byte[] rgba)
         {
             lastStatus = null;
+            if (rawSupported && (long)rgba.Length * targetFps <= RawBytesPerSecond)
+            {
+                transport.SendPreview(LiveLinkJson.Serialize(new SyncMessage
+                {
+                    type = "preview", session = session, previewFormat = "rgba",
+                    previewWidth = w, previewHeight = h
+                }), rgba);
+                return;
+            }
             int quality = jpegQuality;
+            encodingGeneration = generation;
             encoding = Task.Run(() =>
             {
                 byte[] jpg = ImageConversion.EncodeArrayToJPG(rgba, GraphicsFormat.R8G8B8A8_UNorm, (uint)w, (uint)h, 0, quality);

@@ -29,6 +29,7 @@ from .preview import (
     OVERLAY_HEADER_HEIGHT,
     OVERLAY_MARGIN,
     OVERLAY_MIN_WIDTH,
+    cleanup_stream_image,
     configure_preview_area,
     find_preview_area,
     is_preview_area,
@@ -42,6 +43,7 @@ _paused = False
 _scene_ids = {}
 _keymaps = []
 _transform_fields = {"position", "rotation", "scale"}
+MAX_PREVIEW_TRANSFORMS = 128
 
 
 class SyncConflict(ValueError):
@@ -214,21 +216,23 @@ def _mesh_record(obj, depsgraph, unit):
         evaluated.to_mesh_clear()
 
 
-def _metadata(obj, ident, ids, depsgraph, unit, material_cache=None):
-    evaluated = obj.evaluated_get(depsgraph)
-    matrix = evaluated.matrix_world.copy()
-    parent_id = ids.get(obj.parent, "")
-    if parent_id:
-        matrix = obj.parent.evaluated_get(depsgraph).matrix_world.inverted_safe() @ matrix
+def _object_transform(obj, parent, depsgraph, unit):
+    matrix = obj.evaluated_get(depsgraph).matrix_world.copy()
+    if parent is not None:
+        matrix = parent.evaluated_get(depsgraph).matrix_world.inverted_safe() @ matrix
     position, rotation, scale = matrix.decompose()
     # q and -q represent the same orientation; normalize sign for stable deltas.
     if rotation.w < 0:
         rotation.negate()
-    result = {"id": ident, "name": obj.name, "kind": _kind(obj),
-              "parentId": parent_id,
-              "position": _rounded((position.x * unit, position.z * unit, position.y * unit)),
-              "rotation": _rounded((-rotation.x, -rotation.z, -rotation.y, rotation.w)),
-              "scale": _rounded((scale.x, scale.z, scale.y)),
+    return {"position": _rounded((position.x * unit, position.z * unit, position.y * unit)),
+            "rotation": _rounded((-rotation.x, -rotation.z, -rotation.y, rotation.w)),
+            "scale": _rounded((scale.x, scale.z, scale.y))}
+
+
+def _metadata(obj, ident, ids, depsgraph, unit, material_cache=None):
+    parent_id = ids.get(obj.parent, "")
+    result = {"id": ident, "name": obj.name, "kind": _kind(obj), "parentId": parent_id,
+              **_object_transform(obj, obj.parent if parent_id else None, depsgraph, unit),
               "visible": not (obj.hide_render or obj.hide_get())}
     if result["kind"] == "MESH":
         def record(material):
@@ -290,6 +294,8 @@ class Bridge:
         self.baseline = {}
         self.geometry = {}
         self.materials = {}
+        self.transform_updates = {}
+        self.next_transform = 0
         self.full = True
         self.port = scene.bul_settings.port
         self.last_unit = _unit(scene)
@@ -297,6 +303,7 @@ class Bridge:
         self.next_redraw = 0
         self.preview_dirty = False
         self.next_preview_redraw = 0
+        self.latest_preview = None
 
     @property
     def scene(self):
@@ -322,6 +329,8 @@ class Bridge:
         self.ready = False
         self.blocked = False
         self.preview_request = None
+        self.latest_preview = None
+        self.transform_updates.clear()
         if preview.scene_uid == self.scene_uid:
             preview.clear()
         self.connecting = False
@@ -430,16 +439,6 @@ class Bridge:
             return
         # Bound work per UI tick; never block Blender's main thread on I/O.
         for _ in range(16):
-            if not self.outgoing:
-                break
-            try:
-                count = self.sock.send(memoryview(self.outgoing)[:262144])
-            except BlockingIOError:
-                break
-            if count == 0:
-                raise ConnectionError("Connexion fermée")
-            del self.outgoing[:count]
-        for _ in range(16):
             try:
                 data = self.sock.recv(262144)
             except BlockingIOError:
@@ -453,22 +452,7 @@ class Bridge:
                     if message["session"] != self.peer_session:
                         raise ValueError("Session Unity incompatible")
                     if message["type"] in {"preview", "preview_status"}:
-                        if self.scene.bul_settings.unity_preview:
-                            if message["type"] == "preview":
-                                try:
-                                    preview.receive(self.scene, message)
-                                    if preview.status:
-                                        preview.status = ""
-                                        self.ui_dirty = True
-                                except (ValueError, TypeError) as error:
-                                    preview.status = str(error)
-                                    self.ui_dirty = True
-                            else:
-                                status = message["status"][:155]
-                                if preview.status != status:
-                                    preview.status = status
-                                    self.ui_dirty = True
-                            self.preview_dirty = True
+                        self.latest_preview = message
                         continue
                     if message["type"] == "ack":
                         self.acknowledge(message["received"])
@@ -494,18 +478,46 @@ class Bridge:
                         self.remote_revision = seq
                     self.ack_due = True
 
-        if self.ready and not self.outgoing:
-            if self.ack_due:
-                self.queue(dict(self.envelope("ack"), received=self.remote_revision))
-                self.ack_due = False
-            else:
-                while self.unsent:
-                    payload = self.pending.get(self.unsent.pop(0))
-                    if payload is not None:
-                        self.outgoing.extend(payload)
-                        break
-                if not self.outgoing:
-                    self.request_preview()
+    def flush(self):
+        if not self.sock or self.connecting:
+            return
+        for _ in range(16):
+            if not self.outgoing and self.ready:
+                if self.ack_due:
+                    self.queue(dict(self.envelope("ack"), received=self.remote_revision))
+                    self.ack_due = False
+                else:
+                    while self.unsent and not self.outgoing:
+                        payload = self.pending.get(self.unsent.pop(0))
+                        if payload is not None:
+                            self.outgoing.extend(payload)
+                    if not self.outgoing:
+                        self.request_preview()
+            if not self.outgoing:
+                break
+            try:
+                count = self.sock.send(memoryview(self.outgoing)[:262144])
+            except BlockingIOError:
+                break
+            if count == 0:
+                raise ConnectionError("Connexion fermée")
+            del self.outgoing[:count]
+
+    def display_preview(self, scene):
+        message, self.latest_preview = self.latest_preview, None
+        if message is None or not self.ready or not scene.bul_settings.unity_preview:
+            return
+        previous_status = preview.status
+        if message["type"] == "preview":
+            try:
+                preview.receive(scene, message)
+            except (ValueError, TypeError) as error:
+                preview.status = str(error)
+        else:
+            preview.status = message["status"][:155]
+        if preview.status != previous_status:
+            self.ui_dirty = True
+        self.preview_dirty = True
 
     def request_preview(self):
         if not self.progressive:
@@ -521,6 +533,7 @@ class Bridge:
             previewWidth=value[1],
             previewFps=value[2],
             previewQuality=value[3],
+            previewFormat="rgba",
         ))
         if value[0]:
             preview.subscribe(self.scene)
@@ -648,6 +661,7 @@ class Bridge:
             self.next_geometry = 0
         geometry_allowed = self.full or now >= self.next_geometry
         changed, deleted = self.collect(force=self.full, geometry_allowed=geometry_allowed)
+        self.transform_updates.clear()
         if geometry_allowed:
             self.next_geometry = time.monotonic() + .25
         if changed or deleted or self.full:
@@ -662,6 +676,36 @@ class Bridge:
                 raise
             self.ui_dirty = True
             self.full = False
+
+    def sync_preview_transforms(self, scene, now):
+        if (not self.transform_updates or now < self.next_transform or not self.ready or self.full
+                or self.stream is not None or self.stream_end or self.outgoing or self.unsent
+                or len(self.pending) >= 15 or _unit(scene) != self.last_unit):
+            return
+        self.next_transform = now + 1 / scene.bul_settings.preview_fps
+        updates, self.transform_updates = self.transform_updates, {}
+        graph = bpy.context.evaluated_depsgraph_get()
+        changed, baseline = [], {}
+        for ident, name in updates.items():
+            obj = scene.objects.get(name)
+            previous = self.baseline.get(ident)
+            if obj is None or obj.get(ID_KEY) != ident or previous is None or _kind(obj) != previous["kind"]:
+                continue
+            parent = obj.parent
+            if parent is not None and (parent.library or scene.objects.get(parent.name) != parent):
+                parent = None
+            if (parent.get(ID_KEY) if parent is not None else "") != previous["parentId"]:
+                continue
+            transform = _object_transform(obj, parent, graph, self.last_unit)
+            fields = [key for key, value in transform.items() if value != previous[key]]
+            if not fields:
+                continue
+            baseline[ident] = dict(previous, **transform)
+            changed.append(dict(transform, id=ident, name=previous["name"], kind=previous["kind"],
+                                parentId=previous["parentId"], visible=previous["visible"], fields=fields))
+        if changed:
+            self.queue_sync(dict(self.envelope("sync"), full=False, objects=changed, deleted=[]))
+            self.baseline.update(baseline)
 
     def start_stream(self):
         global _all_geometry_dirty
@@ -1029,11 +1073,19 @@ def _apply_payload(obj, record, unit):
 def _depsgraph_changed(scene, depsgraph):
     if not _bridge:
         return
+    track_transforms = (_bridge.ready and scene.session_uid == _bridge.scene_uid
+                        and scene.bul_settings.unity_preview)
     for update in depsgraph.updates:
         data = update.id
         if isinstance(data, bpy.types.Object):
             if update.is_updated_geometry:
                 _dirty_objects.add(data.original.as_pointer())
+            if track_transforms and update.is_updated_transform:
+                obj = data.original
+                ident = obj.get(ID_KEY)
+                if isinstance(ident, str) and ident and (ident in _bridge.transform_updates
+                        or len(_bridge.transform_updates) < MAX_PREVIEW_TRANSFORMS):
+                    _bridge.transform_updates[ident] = obj.name
         elif isinstance(data, (bpy.types.Mesh, bpy.types.Curve, bpy.types.MetaBall)):
             _dirty_data.add(data.original.as_pointer())
 
@@ -1042,7 +1094,7 @@ def _depsgraph_changed(scene, depsgraph):
 def _undo_changed(*_args):
     global _all_geometry_dirty
     _all_geometry_dirty = True
-    preview.invalidate_texture()
+    cleanup_stream_image()
 
 
 @persistent
@@ -1052,7 +1104,7 @@ def _file_loaded(*_args):
 
 @persistent
 def _save_pre(*_args):
-    preview.cleanup_stream_image()
+    cleanup_stream_image()
 
 
 def _timer():
@@ -1075,6 +1127,10 @@ def _timer():
         if bridge.stream is not None or bridge.full or now - bridge.last_tick >= 1 / max(1, bridge.scene.bul_settings.rate):
             bridge.last_tick = now
             bridge.sync()
+        elif scene.bul_settings.unity_preview:
+            bridge.sync_preview_transforms(scene, now)
+        bridge.flush()
+        bridge.display_preview(scene)
     except (OSError, ValueError, RuntimeError, ReferenceError, TypeError, KeyError, OverflowError) as error:
         print("[Blender Unity Live]", type(error).__name__, error)
         bridge.close("Erreur : " + str(error)[:160])
@@ -1093,7 +1149,7 @@ def _timer():
                     area.tag_redraw()
         bridge.ui_dirty = False
         bridge.next_redraw = now + .25
-    return .016 if active_scene and active_scene.bul_settings.unity_preview else .02
+    return .012 if active_scene and active_scene.bul_settings.unity_preview else .02
 
 
 def _stop():
@@ -1131,8 +1187,9 @@ class BUL_Settings(bpy.types.PropertyGroup):
         update=_preview_mode_updated,
     )
     preview_width: IntProperty(name="Largeur de l’aperçu", min=256, max=1920, default=640)
-    preview_fps: IntProperty(name="FPS max", min=5, max=30, default=24)
-    preview_quality: IntProperty(name="Qualité JPEG", min=40, max=95, default=82)
+    preview_fps: IntProperty(name="FPS max", min=5, max=30, default=30)
+    preview_quality: IntProperty(name="Qualité JPEG", min=40, max=95, default=82,
+        description="Qualité utilisée lorsque le flux est transmis en JPEG")
     preview_overlay_x: IntProperty(name="Position X", default=16, min=0, max=16384)
     preview_overlay_y: IntProperty(name="Position Y", default=24, min=0, max=16384)
     preview_overlay_width: IntProperty(name="Taille d’affichage", default=480, min=120, max=4096)
