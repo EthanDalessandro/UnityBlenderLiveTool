@@ -16,6 +16,7 @@ namespace BlenderUnityLive.Editor
         const string HistoryKey = "BlenderUnityLive.SessionHistory";
         const string PrefabHistoryIndex = HistoryKey + ".Prefabs";
         const int HistoryLimit = 8 * 1024 * 1024;
+        const double PrefabCleanupDelay = .65;
         static LocalTransport transport;
         static LiveLinkCodec.ApplyWork import;
         static LiveLinkCodec.ProgressiveState streaming;
@@ -40,6 +41,8 @@ namespace BlenderUnityLive.Editor
         static double nextListen;
         static double nextTick;
         static double nextSave;
+        static LiveLinkRoot savedPrefabToClean;
+        static double prefabCleanupAt;
         static double connectedAt;
         static bool wantsRunning;
         static int port = 9876;
@@ -136,6 +139,7 @@ namespace BlenderUnityLive.Editor
 
         static void ResetContextForTargetChange()
         {
+            savedPrefabToClean = null;
             StopTransport();
             ResetHistory();
             Root = null;
@@ -347,7 +351,29 @@ namespace BlenderUnityLive.Editor
         static void OnPrefabSaved(GameObject savedRoot)
         {
             if (IsBusy || savedRoot == null || !savedRoot.TryGetComponent<LiveLinkRoot>(out var root)) return;
+            if (LiveLinkPreview.IsEnabled && root == Root)
+            {
+                savedPrefabToClean = root;
+                prefabCleanupAt = EditorApplication.timeSinceStartup + PrefabCleanupDelay;
+                return;
+            }
             if (LiveLinkAssetStore.PruneUnusedSubAssets(root) > 0) LiveLinkCodec.SaveAssets();
+        }
+
+        static void CleanSavedPrefab(double now)
+        {
+            LiveLinkRoot root = savedPrefabToClean;
+            if (root == null || now < prefabCleanupAt || IsBusy) return;
+            savedPrefabToClean = null;
+            PrefabStage stage = PrefabStageUtility.GetCurrentPrefabStage();
+            if (stage == null || stage.prefabContentsRoot != root.gameObject) return;
+            try
+            {
+                GameObject savedAsset = AssetDatabase.LoadAssetAtPath<GameObject>(stage.assetPath);
+                if (savedAsset != null && LiveLinkAssetStore.PruneUnusedSubAssets(root, savedAsset) > 0)
+                    LiveLinkCodec.SaveAssets();
+            }
+            catch (Exception ex) { Debug.LogWarning("Nettoyage Blender Unity Live : " + ex.Message); }
         }
 
         static void OnSceneSaved(Scene scene)
@@ -576,6 +602,7 @@ namespace BlenderUnityLive.Editor
             if (transport == null)
             {
                 if (wantsRunning && CanListenInCurrentContext() && now >= nextListen) Listen();
+                CleanSavedPrefab(now);
                 return;
             }
             if (!CanListenInCurrentContext())
@@ -703,6 +730,7 @@ namespace BlenderUnityLive.Editor
                     SendChanges();
                 }
                 RefreshPreviewAndAssets(now);
+                CleanSavedPrefab(now);
             }
             catch (Exception ex)
             {
@@ -978,6 +1006,7 @@ namespace BlenderUnityLive.Editor
         static void AdvanceImport(double now)
         {
             if (!import.Step()) return;
+            if (savedPrefabToClean != null) prefabCleanupAt = EditorApplication.timeSinceStartup + PrefabCleanupDelay;
             if (importingMessage.full && IsInPrefabMode) CommitSource();
             foreach (string id in importingMessage.deleted ?? Array.Empty<string>()) baseline.Remove(id);
             received = importingMessage.sequence;

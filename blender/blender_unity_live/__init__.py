@@ -318,7 +318,6 @@ class Bridge:
         self.ui_dirty = True
         self.next_redraw = 0
         self.preview_dirty = False
-        self.next_preview_redraw = 0
         self.latest_preview = None
 
     @property
@@ -1165,11 +1164,10 @@ def _timer():
         bridge.close("Erreur : " + str(error)[:160])
     now = time.monotonic()
     active_scene = bridge.scene
-    if bridge.preview_dirty and now >= bridge.next_preview_redraw:
+    if bridge.preview_dirty:
         mode = active_scene.bul_settings.preview_mode if active_scene else "WINDOW"
         tag_preview_areas(getattr(bpy.context, "window_manager", None), mode)
         bridge.preview_dirty = False
-        bridge.next_preview_redraw = now + .016
     if bridge.ui_dirty and now >= bridge.next_redraw:
         wm = getattr(bpy.context, "window_manager", None)
         for window in wm.windows if wm else []:

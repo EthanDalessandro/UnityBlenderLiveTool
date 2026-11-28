@@ -864,16 +864,25 @@ namespace BlenderUnityLive.Editor
             if (message == null || message.protocol != 1 || message.type != "sync") throw new ArgumentException("Protocole incompatible.");
             ObjectRecord[] records = message.objects ?? Array.Empty<ObjectRecord>();
             if (records.Length > 100000) throw new ArgumentException("Trop d'objets.");
-            var parents = new Dictionary<string, string>();
-            if (!message.full)
+
+            static string ParentId(LiveLinkObject marker)
+            {
+                var parent = marker.transform.parent.GetComponent<LiveLinkObject>();
+                return parent != null ? parent.id : "";
+            }
+
+            // Position, rotation and scale packets keep the same parent. Validate the payload without rebuilding the entire graph.
+            bool hierarchyChanged = message.full || (message.deleted?.Length ?? 0) != 0 ||
+                records.Any(record => record?.id == null || !existing.TryGetValue(record.id, out var marker) ||
+                    ParentId(marker) != (record.parentId ?? "") ||
+                    (!string.IsNullOrEmpty(record.parentId) && !existing.ContainsKey(record.parentId)));
+            var parents = hierarchyChanged ? new Dictionary<string, string>() : null;
+            if (hierarchyChanged && !message.full)
                 foreach (var pair in existing)
-                {
-                    var parent = pair.Value.transform.parent.GetComponent<LiveLinkObject>();
-                    parents[pair.Key] = parent != null ? parent.id : "";
-                }
+                    parents[pair.Key] = ParentId(pair.Value);
             var received = new HashSet<string>();
-            var validatedMeshes = new HashSet<MeshRecord>();
-            var validatedPalettes = new HashSet<MaterialRecord[]>();
+            HashSet<MeshRecord> validatedMeshes = null;
+            HashSet<MaterialRecord[]> validatedPalettes = null;
             var deleted = new HashSet<string>();
             foreach (string id in message.deleted ?? Array.Empty<string>())
             {
@@ -890,9 +899,9 @@ namespace BlenderUnityLive.Editor
                 Floats(record.position, 3, "position"); Floats(record.rotation, 4, "rotation"); Floats(record.scale, 3, "scale");
                 if (record.rotation.Sum(v => v * v) < 1e-10f) throw new ArgumentException("Quaternion nul.");
                 if (record.kind == "MESH" && message.phase != "layout" && (!existing.ContainsKey(record.id) || message.full) && record.mesh == null) throw new ArgumentException("Maillage manquant à la création.");
-                parents[record.id] = record.parentId ?? "";
-                if (record.kind == "MESH" && record.mesh != null && validatedMeshes.Add(record.mesh)) ValidateMesh(record.mesh);
-                if (record.kind == "MESH" && record.materials != null && validatedPalettes.Add(record.materials)) ValidateMaterials(record.materials);
+                if (hierarchyChanged) parents[record.id] = record.parentId ?? "";
+                if (record.kind == "MESH" && record.mesh != null && (validatedMeshes ??= new HashSet<MeshRecord>()).Add(record.mesh)) ValidateMesh(record.mesh);
+                if (record.kind == "MESH" && record.materials != null && (validatedPalettes ??= new HashSet<MaterialRecord[]>()).Add(record.materials)) ValidateMaterials(record.materials);
                 if (record.kind == "LIGHT" && record.light != null)
                 {
                     Floats(record.light.color, -1, "light.color");
@@ -900,6 +909,7 @@ namespace BlenderUnityLive.Editor
                 }
                 if (record.kind == "CAMERA" && record.camera != null && (!Finite(record.camera.fov) || record.camera.fov <= 0 || record.camera.fov >= 180 || !Finite(record.camera.orthoSize) || record.camera.orthoSize <= 0 || !Finite(record.camera.near) || record.camera.near <= 0 || !Finite(record.camera.far) || record.camera.far <= record.camera.near)) throw new ArgumentException("Caméra invalide.");
             }
+            if (!hierarchyChanged) return;
             // Existing children of a deleted parent are detached by Apply.
             foreach (string id in parents.Keys.ToArray())
                 if (!string.IsNullOrEmpty(parents[id]) && !parents.ContainsKey(parents[id]))

@@ -188,7 +188,7 @@ namespace BlenderUnityLive.Editor
             }
         }
 
-        internal static int PruneUnusedSubAssets(LiveLinkRoot root)
+        internal static int PruneUnusedSubAssets(LiveLinkRoot root, GameObject savedPrefab = null)
         {
             if (root == null || EditorApplication.isPlayingOrWillChangePlaymode || EditorApplication.isCompiling ||
                 !Guid.TryParse(root.linkId, out _))
@@ -206,6 +206,8 @@ namespace BlenderUnityLive.Editor
             if (unused.Count == 0) return 0;
 
             HashSet<Object> used = CollectUsedAssetsInLoadedScenes();
+            // A deferred post-save pass must protect references in both the edited stage and the saved asset.
+            if (savedPrefab != null) CollectUsedAssetsInHierarchy(savedPrefab, used, includeSerializedReferences: true);
             unused.RemoveAll(used.Contains);
             if (unused.Count == 0 || HasDirectExternalReference(handle.AssetPath)) return 0;
 
