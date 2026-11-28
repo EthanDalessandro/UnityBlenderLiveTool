@@ -17,6 +17,7 @@ namespace BlenderUnityLive.Editor
         const string HistoryKey = "BlenderUnityLive.SessionHistory";
         const string PrefabHistoryIndex = HistoryKey + ".Prefabs";
         const int HistoryLimit = 8 * 1024 * 1024;
+        const int MaxPreviewTransformObjects = 128;
         const double PrefabCleanupDelay = .65;
         const double PrefabAutoSaveDelay = .5;
         static readonly FieldInfo StageAutoSavePause = typeof(PrefabStage).GetField("m_TemporarilyDisableAutoSave",
@@ -725,6 +726,7 @@ namespace BlenderUnityLive.Editor
                         continue;
                     }
                     Dictionary<string, LiveLinkObject> markers = null;
+                    bool transformOnly = false;
                     if (message.phase == "layout")
                     {
                         if (!message.full || message.meshTotal < 0 || (message.deleted?.Length ?? 0) != 0 ||
@@ -759,11 +761,14 @@ namespace BlenderUnityLive.Editor
                             throw new ArgumentException("Attente d'une scène Blender complète.");
                         if (!message.full)
                         {
-                            markers = LiveLinkCodec.Discover(Root, registerMissing: !prefab);
+                            if (prefab && LiveLinkPreview.IsEnabled)
+                                markers = FindPrefabTransformMarkers(message);
+                            transformOnly = markers != null;
+                            markers ??= LiveLinkCodec.Discover(Root, registerMissing: !prefab);
                             if (!PrepareChanges(message, markers)) return;
                         }
                     }
-                    BeginImport(message, markers, now);
+                    BeginImport(message, markers, now, transformOnly);
                     return;
                 }
                 if (IsConnected && !HasSnapshot && rejectedScene == null && now - connectedAt > (IsStreaming ? 120 : 30))
@@ -800,7 +805,7 @@ namespace BlenderUnityLive.Editor
             }
         }
 
-        static void BeginImport(SyncMessage message, Dictionary<string, LiveLinkObject> markers, double now)
+        static void BeginImport(SyncMessage message, Dictionary<string, LiveLinkObject> markers, double now, bool transformOnly = false)
         {
             if (message.full && verifyingRestart != null)
             {
@@ -824,7 +829,7 @@ namespace BlenderUnityLive.Editor
                 return;
             }
 
-            import = new LiveLinkCodec.ApplyWork(Root, message, RememberRemoteChange, streaming, markers);
+            import = new LiveLinkCodec.ApplyWork(Root, message, RememberRemoteChange, streaming, markers, transformOnly);
             importingMessage = message;
             if (!message.full) PausePrefabAutoSave(now);
             if (message.full)
@@ -946,6 +951,47 @@ namespace BlenderUnityLive.Editor
         }
 
         static readonly string[] ModelFields = { "name", "kind", "parentId", "position", "rotation", "scale", "visible", "camera", "light", "mesh", "materials" };
+
+        static Dictionary<string, LiveLinkObject> FindPrefabTransformMarkers(SyncMessage message)
+        {
+            ObjectRecord[] objects = message.objects;
+            if (objects == null || objects.Length == 0 || objects.Length > MaxPreviewTransformObjects ||
+                (message.deleted?.Length ?? 0) != 0) return null;
+
+            Transform root = Root.transform;
+            if (root.TryGetComponent<LiveLinkObject>(out _)) return null;
+            var markers = new Dictionary<string, LiveLinkObject>(objects.Length);
+            foreach (ObjectRecord record in objects)
+            {
+                if (record?.id == null || record.fields == null || record.fields.Length == 0 ||
+                    record.fields.Any(field => !IsTransform(field)) || !baseline.TryGetValue(record.id, out var state)) return null;
+                LiveLinkObject marker = state.Marker;
+                if (marker == null || marker.id != record.id) return null;
+                Transform current = marker.transform;
+                Transform parent = current.parent;
+                if (parent == null) return null;
+                string parentId = "";
+                if (parent != root)
+                {
+                    if (!parent.TryGetComponent<LiveLinkObject>(out var linkedParent)) return null;
+                    parentId = linkedParent.id;
+                }
+                if (parentId != (record.parentId ?? "")) return null;
+
+                // Recheck the live ancestor chain. A cached reference may have been moved under a nested Prefab or outside the link.
+                while (current != root)
+                {
+                    if (current == null || LiveLinkCodec.IsProtectedBranch(current, prefab: true) ||
+                        current.TryGetComponent<LiveLinkGenerated>(out _) || !current.TryGetComponent<LiveLinkObject>(out var linked) ||
+                        string.IsNullOrEmpty(linked.id) || !baseline.TryGetValue(linked.id, out var linkedState) || linkedState.Marker != linked)
+                        return null;
+                    if (markers.ContainsKey(linked.id)) break;
+                    markers.Add(linked.id, linked);
+                    current = current.parent;
+                }
+            }
+            return markers;
+        }
 
         static bool PrepareChanges(SyncMessage message, Dictionary<string, LiveLinkObject> markers)
         {

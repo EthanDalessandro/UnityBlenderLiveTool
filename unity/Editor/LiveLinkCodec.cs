@@ -161,7 +161,7 @@ namespace BlenderUnityLive.Editor
                     record.materials = ExportMaterials(renderer != null ? renderer.sharedMaterials : Array.Empty<Material>(), materialCache);
                 }
             }
-            return new RecordState { Record = record, Geometry = geometry };
+            return new RecordState { Record = record, Geometry = geometry, Marker = marker };
         }
 
         static float[] Vector(Vector3 v) => new[] { v.x, v.y, v.z };
@@ -314,7 +314,7 @@ namespace BlenderUnityLive.Editor
             internal int Applied { get; private set; }
 
             internal ApplyWork(LiveLinkRoot root, SyncMessage message, Action<ObjectRecord, LiveLinkObject> applied,
-                ProgressiveState progressive, Dictionary<string, LiveLinkObject> markers)
+                ProgressiveState progressive, Dictionary<string, LiveLinkObject> markers, bool transformOnly)
             {
                 this.root = root;
                 prefab = PrefabStageUtility.GetPrefabStage(root.gameObject) != null;
@@ -345,7 +345,7 @@ namespace BlenderUnityLive.Editor
                 if (incoming.Any(record => record.kind == "MESH" && (record.mesh != null || record.materials?.Length > 0)))
                     container = LiveLinkAssetStore.EnsureContainer(root);
                 Total = incoming.Length + removals.Count;
-                operations = UpdateScene(markers, incoming, removals).GetEnumerator();
+                operations = UpdateScene(markers, incoming, removals, transformOnly).GetEnumerator();
             }
 
             IEnumerable<int> UpdateGeometry(ObjectRecord[] records, ProgressiveState state)
@@ -458,7 +458,8 @@ namespace BlenderUnityLive.Editor
                 EditorSceneManager.MarkSceneDirty(root.gameObject.scene);
             }
 
-            IEnumerable<int> UpdateScene(Dictionary<string, LiveLinkObject> markers, ObjectRecord[] incoming, HashSet<string> removals)
+            IEnumerable<int> UpdateScene(Dictionary<string, LiveLinkObject> markers, ObjectRecord[] incoming,
+                HashSet<string> removals, bool transformOnly)
             {
                 void Reparent(Transform child, Transform parent, bool keepWorld)
                 {
@@ -488,27 +489,31 @@ namespace BlenderUnityLive.Editor
                         }
                         yield return 0;
                     }
-                var reparent = new HashSet<string>();
-                foreach (ObjectRecord record in incoming)
+                HashSet<string> reparent = null;
+                if (!transformOnly)
                 {
-                    if (!markers.TryGetValue(record.id, out var marker))
+                    reparent = new HashSet<string>();
+                    foreach (ObjectRecord record in incoming)
                     {
-                        MarkSceneChanged();
-                        var go = new GameObject(record.name);
-                        go.transform.SetParent(root.transform, false);
-                        marker = go.AddComponent<LiveLinkObject>();
-                        marker.id = record.id;
-                        if (prefab) Undo.RegisterCreatedObjectUndo(go, ImportUndo);
-                        markers.Add(record.id, marker);
+                        if (!markers.TryGetValue(record.id, out var marker))
+                        {
+                            MarkSceneChanged();
+                            var go = new GameObject(record.name);
+                            go.transform.SetParent(root.transform, false);
+                            marker = go.AddComponent<LiveLinkObject>();
+                            marker.id = record.id;
+                            if (prefab) Undo.RegisterCreatedObjectUndo(go, ImportUndo);
+                            markers.Add(record.id, marker);
+                        }
+                        else if (ParentId(marker) != (record.parentId ?? ""))
+                        {
+                            MarkSceneChanged();
+                            // Break old links before adding new links, including parent/child reversals.
+                            Reparent(marker.transform, root.transform, false);
+                        }
+                        if (ParentId(marker) != (record.parentId ?? "")) reparent.Add(record.id);
+                        yield return 0;
                     }
-                    else if (ParentId(marker) != (record.parentId ?? ""))
-                    {
-                        MarkSceneChanged();
-                        // Break old links before adding new links, including parent/child reversals.
-                        Reparent(marker.transform, root.transform, false);
-                    }
-                    if (ParentId(marker) != (record.parentId ?? "")) reparent.Add(record.id);
-                    yield return 0;
                 }
                 Dictionary<string, Mesh> sharedMeshes = null;
                 Dictionary<string, Material[]> sharedMaterials = null;
@@ -517,7 +522,7 @@ namespace BlenderUnityLive.Editor
                 {
                     var marker = markers[record.id];
                     Transform t = marker.transform;
-                    if (reparent.Contains(record.id))
+                    if (reparent?.Contains(record.id) == true)
                     {
                         MarkSceneChanged();
                         Reparent(t, markers[record.parentId].transform, false);
@@ -543,23 +548,26 @@ namespace BlenderUnityLive.Editor
                         t.localScale = scale;
                         EditorUtility.SetDirty(t);
                     }
-                    var go = marker.gameObject;
-                    if (go.name != record.name)
+                    if (!transformOnly)
                     {
-                        MarkSceneChanged();
-                        RecordChange(go, prefab);
-                        go.name = record.name;
-                        EditorUtility.SetDirty(go);
-                    }
-                    if (record.meshRef != null) sharedMeshes ??= new Dictionary<string, Mesh>();
-                    if (record.materialRef != null) sharedMaterials ??= new Dictionary<string, Material[]>();
-                    ApplyComponents(marker, record, container, beginAssetBatch, markSceneChanged, prefab, sharedMeshes, sharedMaterials);
-                    if (go.activeSelf != record.visible)
-                    {
-                        MarkSceneChanged();
-                        RecordChange(go, prefab);
-                        go.SetActive(record.visible);
-                        EditorUtility.SetDirty(go);
+                        var go = marker.gameObject;
+                        if (go.name != record.name)
+                        {
+                            MarkSceneChanged();
+                            RecordChange(go, prefab);
+                            go.name = record.name;
+                            EditorUtility.SetDirty(go);
+                        }
+                        if (record.meshRef != null) sharedMeshes ??= new Dictionary<string, Mesh>();
+                        if (record.materialRef != null) sharedMaterials ??= new Dictionary<string, Material[]>();
+                        ApplyComponents(marker, record, container, beginAssetBatch, markSceneChanged, prefab, sharedMeshes, sharedMaterials);
+                        if (go.activeSelf != record.visible)
+                        {
+                            MarkSceneChanged();
+                            RecordChange(go, prefab);
+                            go.SetActive(record.visible);
+                            EditorUtility.SetDirty(go);
+                        }
                     }
                     applied?.Invoke(record, marker);
                     Applied++;

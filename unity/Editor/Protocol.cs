@@ -98,6 +98,7 @@ namespace BlenderUnityLive.Editor
     {
         public ObjectRecord Record;
         public string Geometry;
+        internal LiveLinkObject Marker;
 
         internal bool HasSameMetadata(RecordState other)
         {
