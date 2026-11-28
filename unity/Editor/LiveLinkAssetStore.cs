@@ -39,6 +39,9 @@ namespace BlenderUnityLive.Editor
 
         internal static void ClearCache() => Handles.Clear();
 
+        internal static string ContainerId(LiveLinkRoot root) =>
+            Guid.TryParse(root.prefabContainerId, out _) ? root.prefabContainerId : root.linkId;
+
         internal static bool HasDirtyContainers
         {
             get
@@ -52,7 +55,7 @@ namespace BlenderUnityLive.Editor
         internal static ContainerHandle EnsureContainer(LiveLinkRoot root)
         {
             if (root == null) throw new ArgumentNullException(nameof(root));
-            string id = Guid.Parse(root.linkId).ToString("N");
+            string id = Guid.Parse(ContainerId(root)).ToString("N");
             if (Handles.TryGetValue(id, out ContainerHandle cached) && cached.MainAsset != null &&
                 AssetDatabase.GetAssetPath(cached.MainAsset) == cached.AssetPath)
                 return cached;
@@ -191,17 +194,23 @@ namespace BlenderUnityLive.Editor
                 !Guid.TryParse(root.linkId, out _))
                 return 0;
 
-            ContainerHandle handle = FindExistingContainer(root.linkId);
-            if (handle == null || handle.MainAsset == null || HasDirectExternalReference(handle.AssetPath)) return 0;
+            ContainerHandle handle = FindExistingContainer(ContainerId(root));
+            if (handle == null || handle.MainAsset == null) return 0;
+
+            // Prefab Auto Save can run for a transform change with no orphaned sub-assets.
+            var usedInRoot = new HashSet<Object>();
+            CollectUsedAssetsInHierarchy(root.gameObject, usedInRoot);
+            var unused = AssetDatabase.LoadAllAssetsAtPath(handle.AssetPath)
+                .Where(sub => sub != null && (sub is Mesh || sub is Material) && !usedInRoot.Contains(sub))
+                .ToList();
+            if (unused.Count == 0) return 0;
 
             HashSet<Object> used = CollectUsedAssetsInLoadedScenes();
-            int removed = 0;
-            foreach (Object sub in AssetDatabase.LoadAllAssetsAtPath(handle.AssetPath))
-            {
-                if (sub == null || sub == handle.MainAsset) continue;
-                if (!(sub is Mesh) && !(sub is Material)) continue;
-                if (used.Contains(sub)) continue;
+            unused.RemoveAll(used.Contains);
+            if (unused.Count == 0 || HasDirectExternalReference(handle.AssetPath)) return 0;
 
+            foreach (Object sub in unused)
+            {
                 if (sub is Mesh && handle.Meshes.TryGetValue(sub.name, out Mesh cachedMesh) && cachedMesh == sub)
                     handle.Meshes.Remove(sub.name);
                 else if (sub is Material && handle.Materials.TryGetValue(sub.name, out Material cachedMat) && cachedMat == sub)
@@ -209,10 +218,9 @@ namespace BlenderUnityLive.Editor
 
                 AssetDatabase.RemoveObjectFromAsset(sub);
                 Object.DestroyImmediate(sub, allowDestroyingAssets: true);
-                removed++;
             }
-            if (removed > 0) MarkDirty(handle);
-            return removed;
+            MarkDirty(handle);
+            return unused.Count;
         }
 
         internal static string RunInteractiveCleanup()
@@ -228,7 +236,7 @@ namespace BlenderUnityLive.Editor
             foreach (LiveLinkRoot root in loadedRoots)
             {
                 if (!Guid.TryParse(root.linkId, out _)) continue;
-                ContainerHandle handle = FindExistingContainer(root.linkId);
+                ContainerHandle handle = FindExistingContainer(ContainerId(root));
                 if (handle == null) continue;
                 foreach (Object sub in AssetDatabase.LoadAllAssetsAtPath(handle.AssetPath))
                 {
@@ -288,7 +296,7 @@ namespace BlenderUnityLive.Editor
 
             int prunedCount = 0;
             foreach (LiveLinkRoot root in loadedRoots)
-                prunedCount += PruneUnusedSubAssets(root);
+                if (!root.gameObject.scene.isDirty) prunedCount += PruneUnusedSubAssets(root);
             SaveDirty();
 
             HashSet<string> liveContainers = CollectActiveContainerPaths(loadedRoots);
@@ -351,21 +359,28 @@ namespace BlenderUnityLive.Editor
                 Scene scene = SceneManager.GetSceneAt(i);
                 if (!scene.isLoaded) continue;
                 foreach (GameObject rootGo in scene.GetRootGameObjects())
-                    CollectUsedAssetsInHierarchy(rootGo, used);
+                    CollectUsedAssetsInHierarchy(rootGo, used, includeSerializedReferences: true);
             }
-            AddAssetsFromOpenPrefabStage(used);
+            AddAssetsFromOpenPrefabStage(used, includeSerializedReferences: true);
             return used;
         }
 
-        static void AddAssetsFromOpenPrefabStage(HashSet<Object> used)
+        static void AddAssetsFromOpenPrefabStage(HashSet<Object> used, bool includeSerializedReferences = false)
         {
             PrefabStage stage = PrefabStageUtility.GetCurrentPrefabStage();
             if (stage != null && stage.prefabContentsRoot != null)
-                CollectUsedAssetsInHierarchy(stage.prefabContentsRoot, used);
+                CollectUsedAssetsInHierarchy(stage.prefabContentsRoot, used, includeSerializedReferences);
         }
 
-        static void CollectUsedAssetsInHierarchy(GameObject rootGo, HashSet<Object> used)
+        static void CollectUsedAssetsInHierarchy(GameObject rootGo, HashSet<Object> used, bool includeSerializedReferences = false)
         {
+            if (includeSerializedReferences)
+            {
+                var components = rootGo.GetComponentsInChildren<Component>(true);
+                var targets = components.Where(component => component != null).Cast<Object>().Append(rootGo).ToArray();
+                foreach (Object dependency in EditorUtility.CollectDependencies(targets))
+                    if (dependency is Mesh || dependency is Material) used.Add(dependency);
+            }
             foreach (MeshFilter filter in rootGo.GetComponentsInChildren<MeshFilter>(true))
                 if (filter.sharedMesh != null) used.Add(filter.sharedMesh);
             foreach (MeshCollider collider in rootGo.GetComponentsInChildren<MeshCollider>(true))
@@ -521,21 +536,22 @@ namespace BlenderUnityLive.Editor
             foreach (LiveLinkRoot root in loadedRoots)
             {
                 if (root == null || !Guid.TryParse(root.linkId, out _)) continue;
-                ContainerHandle handle = FindExistingContainer(root.linkId);
+                ContainerHandle handle = FindExistingContainer(ContainerId(root));
                 if (handle != null && !string.IsNullOrEmpty(handle.AssetPath))
                     result.Add(handle.AssetPath);
             }
             return result;
         }
 
-        static List<string> CollectExternalCandidatePaths(string extraExcludedPath = null)
+        static List<string> CollectExternalCandidatePaths(string extraExcludedPath = null, bool includeLoadedScenes = false)
         {
             var excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            for (int i = 0; i < SceneManager.sceneCount; i++)
-            {
-                Scene scene = SceneManager.GetSceneAt(i);
-                if (!string.IsNullOrEmpty(scene.path)) excluded.Add(scene.path);
-            }
+            if (!includeLoadedScenes)
+                for (int i = 0; i < SceneManager.sceneCount; i++)
+                {
+                    Scene scene = SceneManager.GetSceneAt(i);
+                    if (!string.IsNullOrEmpty(scene.path)) excluded.Add(scene.path);
+                }
             PrefabStage stage = PrefabStageUtility.GetCurrentPrefabStage();
             if (stage != null && !string.IsNullOrEmpty(stage.assetPath))
                 excluded.Add(stage.assetPath);
@@ -554,10 +570,10 @@ namespace BlenderUnityLive.Editor
             return candidates;
         }
 
-        internal static bool HasDirectExternalReference(string assetPath, string extraExcludedPath = null)
+        internal static bool HasDirectExternalReference(string assetPath, string extraExcludedPath = null, bool includeLoadedScenes = false)
         {
             if (string.IsNullOrEmpty(assetPath)) return false;
-            List<string> candidates = CollectExternalCandidatePaths(extraExcludedPath);
+            List<string> candidates = CollectExternalCandidatePaths(extraExcludedPath, includeLoadedScenes);
             if (candidates.Count == 0) return false;
             foreach (string dep in AssetDatabase.GetDependencies(candidates.ToArray(), false))
                 if (string.Equals(dep, assetPath, StringComparison.OrdinalIgnoreCase))

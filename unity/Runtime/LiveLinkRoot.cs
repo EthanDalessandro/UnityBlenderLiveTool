@@ -8,5 +8,7 @@ namespace BlenderUnityLive
     {
         [HideInInspector] public string linkId;
         [HideInInspector] public string sourceSceneId;
+        [HideInInspector] public string prefabAssetGuid;
+        [HideInInspector] public string prefabContainerId;
     }
 }

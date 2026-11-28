@@ -19,6 +19,7 @@ namespace BlenderUnityLive.Editor
         static bool enabled, reading, preferAsync;
         static bool rawSupported;
         static bool allowMsaa = true;
+        static bool targetRequestsMsaa;
         static int generation;
         static int width = 640;
         static int targetFps = 30;
@@ -34,6 +35,7 @@ namespace BlenderUnityLive.Editor
         static string lastStatus;
 
         internal static Camera SelectedCamera { get; set; }
+        internal static bool IsEnabled => enabled;
 
         internal static void Configure(bool request, int requestedWidth, int requestedFps, int requestedQuality, bool supportsRaw)
         {
@@ -85,7 +87,8 @@ namespace BlenderUnityLive.Editor
                     nextFrame = now + 1;
                     return;
                 }
-                Camera camera = FindCamera(out float aspect);
+                PrefabStage stage = PrefabStageUtility.GetCurrentPrefabStage();
+                Camera camera = FindCamera(stage, out float aspect);
                 if (camera == null)
                 {
                     Status(transport, session, "Ouvrir une vue Scene ou choisir une caméra dans Unity.");
@@ -96,7 +99,8 @@ namespace BlenderUnityLive.Editor
                 double interval = 1.0 / fps;
                 nextFrame = Math.Max(nextFrame + interval, now + interval * .5);
                 int height = Mathf.Clamp(Mathf.RoundToInt(width / Mathf.Max(.1f, aspect)), 128, 1080);
-                PrepareTarget(width, height);
+                // Prefab Mode already renders a dedicated stage. Keep the stream target single-sampled there.
+                PrepareTarget(width, height, allowMsaa && stage == null);
                 try
                 {
                     Render(camera, target);
@@ -104,8 +108,7 @@ namespace BlenderUnityLive.Editor
                 catch when (target.antiAliasing > 1)
                 {
                     allowMsaa = false;
-                    ReleaseTargets();
-                    PrepareTarget(width, height);
+                    PrepareTarget(width, height, false);
                     Render(camera, target);
                 }
                 RenderTexture source = target;
@@ -152,9 +155,11 @@ namespace BlenderUnityLive.Editor
             }
         }
 
-        static Camera FindCamera(out float aspect)
+        static Camera FindCamera(PrefabStage stage, out float aspect)
         {
-            if (SelectedCamera != null && SelectedCamera.gameObject.scene.isLoaded)
+            bool InPrefab(Camera candidate) => stage == null || stage.IsPartOfPrefabContents(candidate.gameObject);
+
+            if (SelectedCamera != null && SelectedCamera.gameObject.scene.isLoaded && InPrefab(SelectedCamera))
             {
                 aspect = SelectedCamera.aspect;
                 return SelectedCamera;
@@ -166,23 +171,23 @@ namespace BlenderUnityLive.Editor
             if (view != null && view.camera != null)
             {
                 aspect = view.camera.aspect > .1f ? view.camera.aspect : view.position.width / Mathf.Max(1f, view.position.height);
-                return SyncSceneViewMirror(view.camera);
+                return SyncSceneViewMirror(view.camera, stage);
             }
 
-            var scene = SceneManager.GetActiveScene();
+            var scene = stage != null ? stage.scene : SceneManager.GetActiveScene();
             Camera main = Camera.main;
-            if (main != null && main.gameObject.scene == scene)
+            if (main != null && main.gameObject.scene == scene && InPrefab(main))
             {
                 aspect = main.aspect;
                 return main;
             }
-            if (fallbackCamera != null && fallbackCamera.isActiveAndEnabled && fallbackCamera.gameObject.scene == scene)
+            if (fallbackCamera != null && fallbackCamera.isActiveAndEnabled && fallbackCamera.gameObject.scene == scene && InPrefab(fallbackCamera))
             {
                 aspect = fallbackCamera.aspect;
                 return fallbackCamera;
             }
             foreach (var camera in Object.FindObjectsByType<Camera>(FindObjectsSortMode.None))
-                if (camera.isActiveAndEnabled && camera.gameObject.scene == scene)
+                if (camera.isActiveAndEnabled && camera.gameObject.scene == scene && InPrefab(camera))
                 {
                     aspect = camera.aspect;
                     return fallbackCamera = camera;
@@ -191,7 +196,7 @@ namespace BlenderUnityLive.Editor
             return null;
         }
 
-        static Camera SyncSceneViewMirror(Camera sceneCam)
+        static Camera SyncSceneViewMirror(Camera sceneCam, PrefabStage stage)
         {
             if (sceneViewMirror == null)
             {
@@ -206,25 +211,26 @@ namespace BlenderUnityLive.Editor
             sceneViewMirror.rect = new Rect(0, 0, 1, 1);
             sceneViewMirror.ResetAspect();
             sceneViewMirror.transform.SetPositionAndRotation(sceneCam.transform.position, sceneCam.transform.rotation);
-            PrefabStage stage = PrefabStageUtility.GetCurrentPrefabStage();
-            sceneViewMirror.scene = sceneCam.scene.IsValid() ? sceneCam.scene : (stage != null ? stage.scene : default);
+            Scene sourceScene = sceneCam.scene;
+            Scene renderScene = stage != null ? stage.scene : sourceScene;
+            if (sceneViewMirror.scene != renderScene) sceneViewMirror.scene = renderScene;
             return sceneViewMirror;
         }
 
-        static void PrepareTarget(int w, int h)
+        static void PrepareTarget(int w, int h, bool requestMsaa)
         {
-            if (target != null && target.width == w && target.height == h) return;
+            if (target != null && target.width == w && target.height == h && targetRequestsMsaa == requestMsaa) return;
             ReleaseTargets();
+            targetRequestsMsaa = requestMsaa;
             var desc = new RenderTextureDescriptor(w, h, RenderTextureFormat.ARGB32, 24)
             {
                 sRGB = true,
                 useMipMap = false,
                 autoGenerateMips = false,
-                msaaSamples = allowMsaa ? 4 : 1
+                msaaSamples = requestMsaa ? 4 : 1
             };
-            desc.msaaSamples = allowMsaa
-                ? Math.Max(1, Math.Min(4, SystemInfo.GetRenderTextureSupportedMSAASampleCount(desc)))
-                : 1;
+            if (requestMsaa)
+                desc.msaaSamples = Math.Max(1, Math.Min(4, SystemInfo.GetRenderTextureSupportedMSAASampleCount(desc)));
             target = new RenderTexture(desc)
             {
                 name = "Blender Unity Live Preview",

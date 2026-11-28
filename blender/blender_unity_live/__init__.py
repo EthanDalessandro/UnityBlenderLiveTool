@@ -38,9 +38,9 @@ from .preview import (
 )
 
 ID_KEY = "_bul_id"
+SCENE_ID_KEY = "_bul_scene_id"
 _bridge = None
 _paused = False
-_scene_ids = {}
 _keymaps = []
 _transform_fields = {"position", "rotation", "scale"}
 MAX_PREVIEW_TRANSFORMS = 128
@@ -80,6 +80,22 @@ def _uid(obj, seen):
             return None
     seen.add(ident)
     return ident
+
+
+def _scene_identity(scene):
+    stored = scene.get(SCENE_ID_KEY)
+    if isinstance(stored, str):
+        try:
+            ident = uuid.UUID(stored).hex
+        except ValueError:
+            pass
+        else:
+            first = next((other for other in bpy.data.scenes if other.get(SCENE_ID_KEY) == stored), scene)
+            if first == scene:
+                return ident
+    if scene.library is not None:
+        return uuid.uuid5(uuid.NAMESPACE_URL, bpy.path.abspath(scene.library.filepath) + "#" + scene.name).hex
+    return uuid.uuid4().hex
 
 
 def _kind(obj):
@@ -266,7 +282,7 @@ def _metadata(obj, ident, ids, depsgraph, unit, material_cache=None):
 class Bridge:
     def __init__(self, scene):
         self.scene_uid = scene.session_uid
-        self.scene_id = _scene_ids.setdefault(scene.session_uid, uuid.uuid4().hex)
+        self.scene_id = _scene_identity(scene)
         self.session = uuid.uuid4().hex
         self.peer_session = None
         self.peer_name = ""
@@ -398,6 +414,9 @@ class Bridge:
             self.materials.clear()
         self.unsent = list(self.pending)
         self.peer_session = message["session"]
+        scene = self.scene
+        if scene is not None and scene.library is None and scene.get(SCENE_ID_KEY) != self.scene_id:
+            scene[SCENE_ID_KEY] = self.scene_id
         self.ready = True
         self.status(("Reprise · " if resume else "Import initial · ") + self.peer_name)
 
@@ -433,6 +452,8 @@ class Bridge:
             hello = self.envelope("hello")
             hello.update(live=1, progressive=1, sceneId=self.scene_id, sceneName=self.scene.name,
                          resume=self.peer_session is not None, received=self.remote_revision)
+            if self.peer_session is not None:
+                hello["resumeSession"] = self.peer_session
             self.queue(hello)
         elif not self.ready and not self.blocked and time.monotonic() - self.connect_started > 10:
             self.close("Unity ne répond pas au protocole")
@@ -758,7 +779,8 @@ class Bridge:
                 stream["cursor"] += 1
                 try:
                     if obj.get(ID_KEY) != ident or _kind(obj) != "MESH":
-                        continue
+                        self.restart_stream()
+                        return
                     shared_key = _shared_mesh_key(obj, stream["unit"])
                     sig = stream["shared"].get(shared_key) if shared_key else None
                     mesh = None
@@ -774,8 +796,8 @@ class Bridge:
                         if shared_key:
                             stream["shared"][shared_key] = sig
                 except ReferenceError:
-                    # A deleted Blender object will also be removed in the next live tick.
-                    continue
+                    self.restart_stream()
+                    return
                 palette = self.materials[ident]
                 palette_key = tuple(id(material) for material in palette)
                 palette_ref = stream["palettes"].get(palette_key)
@@ -804,6 +826,11 @@ class Bridge:
         if batch:
             self.queue_sync(dict(self.envelope("sync"), phase="geometry", full=False, objects=batch, deleted=[]))
         self.status(f'Maillages {stream["cursor"]}/{len(meshes)} · {self.peer_name}')
+
+    def restart_stream(self):
+        self.stream = None
+        self.full = True
+        self.status("Scène modifiée pendant l’import · reprise de l’envoi")
 
     def apply(self, message):
         global _applying, _all_geometry_dirty
@@ -1094,6 +1121,8 @@ def _depsgraph_changed(scene, depsgraph):
 def _undo_changed(*_args):
     global _all_geometry_dirty
     _all_geometry_dirty = True
+    if _bridge is not None and _bridge.stream is not None:
+        _bridge.restart_stream()
     cleanup_stream_image()
 
 
@@ -1458,7 +1487,6 @@ def unregister():
     _keymaps.clear()
     if bpy.app.timers.is_registered(_timer):
         bpy.app.timers.unregister(_timer)
-    _scene_ids.clear()
     for handlers, callback in ((bpy.app.handlers.depsgraph_update_post, _depsgraph_changed),
                                (bpy.app.handlers.undo_post, _undo_changed),
                                (bpy.app.handlers.redo_post, _undo_changed),

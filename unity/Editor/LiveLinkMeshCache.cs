@@ -246,7 +246,7 @@ namespace BlenderUnityLive.Editor
 
         // Stable across cache eviction/rebuild. This only runs when publishing a
         // changed/received payload, never for an unchanged capture or fallback.
-        static string Fingerprint(MeshRecord record)
+        internal static string Fingerprint(MeshRecord record)
         {
             ulong a = 14695981039346656037UL, b = 7809847782465536322UL;
             Hash(ref a, ref b, record.vertices);

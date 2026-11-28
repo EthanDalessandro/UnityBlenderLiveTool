@@ -55,7 +55,8 @@ namespace BlenderUnityLive.Editor
             {
                 EditorGUILayout.Space();
                 EditorGUILayout.LabelField("État", "Prefab non lié");
-                using (new EditorGUI.DisabledScope(LiveLinkService.IsBusy))
+                string problem = LiveLinkService.PrefabLinkProblem;
+                using (new EditorGUI.DisabledScope(LiveLinkService.IsBusy || problem != null))
                 {
                     if (GUILayout.Button("Lier ce Prefab à Blender"))
                     {
@@ -63,7 +64,8 @@ namespace BlenderUnityLive.Editor
                         catch (Exception ex) { actionError = ex.Message; actionNotice = ""; }
                     }
                 }
-                EditorGUILayout.HelpBox("L'ouverture d'un prefab ne modifie pas son contenu automatiquement. Cliquer ci-dessus pour lier ce prefab à Blender et l'éditer en direct.", MessageType.Info);
+                EditorGUILayout.HelpBox(problem ?? "Cliquer ci-dessus pour lier ce prefab à Blender et l'éditer en direct.",
+                    problem != null ? MessageType.Warning : MessageType.Info);
             }
             else
             {
@@ -90,6 +92,9 @@ namespace BlenderUnityLive.Editor
                         LiveLinkPreview.SelectedCamera == null ? "Caméra d’aperçu (vue Scene)" : "Caméra d’aperçu (verrouillée)",
                         "Vide : suit la vue Scene Unity (y compris en Mode Prefab). Renseignée : verrouille l’aperçu sur cette caméra."),
                     LiveLinkPreview.SelectedCamera, typeof(Camera), true);
+                if (inPrefab && LiveLinkPreview.SelectedCamera != null &&
+                    !PrefabStageUtility.GetCurrentPrefabStage().IsPartOfPrefabContents(LiveLinkPreview.SelectedCamera.gameObject))
+                    EditorGUILayout.HelpBox("La caméra est hors du prefab. L'aperçu suit la vue Scene du prefab.", MessageType.Info);
                 if (LiveLinkService.IsImporting)
                 {
                     int total = LiveLinkService.ImportTotal;

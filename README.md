@@ -31,6 +31,8 @@ https://github.com/EthanDalessandro/UnityBlenderLiveTool.git?path=/unity
 - **Blender :** panneau latéral **N → Unity Live**. L’aperçu en continu suit la vue `Scene` active d’Unity, y compris en Mode Prefab, ou la caméra choisie dans Unity. Il s’affiche dans une fenêtre dockable ou détachable, ou en incrustation redimensionnable et déplaçable dans la Vue 3D.
 - **Réglages de l’aperçu :** `640 px` et `30 FPS` ciblent une faible latence. Avec l’aperçu actif, les déplacements, rotations et changements d’échelle sont transmis pendant la manipulation. Le flux local utilise des pixels bruts aux résolutions modérées et passe en JPEG lorsque le débit serait trop élevé, jusqu’à `1920 px`. Le FPS réel dépend de la vitesse de rendu Unity.
 - **Mode Prefab Unity :** ouvrir un Prefab en édition (**Prefab Mode**) puis cliquer sur **Lier ce Prefab à Blender** dans **Tools → Blender Unity Live** ; `Ctrl+S` sauvegarde le Prefab et met à jour toutes ses instances.
+- Une importation progressive ne modifie le Prefab qu’après réception de tous ses maillages. Les Prefabs imbriqués restent indépendants, et les caméras Unity existantes restent sur leurs objets. L’aperçu en mode Prefab utilise la vue `Scene` ou une caméra de ce Prefab.
+- Sauvegarder le fichier `.blend` après la première liaison pour conserver son identifiant. À la réouverture, Unity reprend la session disponible ou vérifie les deux contenus avant de rétablir la liaison. Si une ancienne liaison ou des modifications hors connexion produisent une divergence, Unity demande de confirmer avant de remplacer les objets synchronisés.
 - Garder la racine liée (`LiveLinkRoot`) à la racine de la scène ou du Prefab Unity avec Position `(0, 0, 0)`, Rotation `(0, 0, 0)` et Scale `(1, 1, 1)`.
 
 ## Correctifs inclus
