@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
@@ -17,6 +18,9 @@ namespace BlenderUnityLive.Editor
         const string PrefabHistoryIndex = HistoryKey + ".Prefabs";
         const int HistoryLimit = 8 * 1024 * 1024;
         const double PrefabCleanupDelay = .65;
+        const double PrefabAutoSaveDelay = .5;
+        static readonly FieldInfo StageAutoSavePause = typeof(PrefabStage).GetField("m_TemporarilyDisableAutoSave",
+            BindingFlags.Instance | BindingFlags.NonPublic);
         static LocalTransport transport;
         static LiveLinkCodec.ApplyWork import;
         static LiveLinkCodec.ProgressiveState streaming;
@@ -43,6 +47,9 @@ namespace BlenderUnityLive.Editor
         static double nextSave;
         static LiveLinkRoot savedPrefabToClean;
         static double prefabCleanupAt;
+        static PrefabStage autoSavePausedStage;
+        static double resumeAutoSaveAt;
+        static bool canPausePrefabAutoSave = StageAutoSavePause?.FieldType == typeof(bool);
         static double connectedAt;
         static bool wantsRunning;
         static int port = 9876;
@@ -294,6 +301,7 @@ namespace BlenderUnityLive.Editor
 
         static void StopTransport()
         {
+            ResumePrefabAutoSave();
             LiveLinkPreview.Stop();
             EndImport();
             DiscardStagedPrefab();
@@ -345,7 +353,40 @@ namespace BlenderUnityLive.Editor
 
         static void OnEditorFocusChanged(bool focused)
         {
-            if (focused && LiveLinkPreview.IsEnabled && IsInPrefabMode) SceneView.RepaintAll();
+            if (!focused) return;
+            ResumePrefabAutoSave();
+            if (LiveLinkPreview.IsEnabled && IsInPrefabMode) SceneView.RepaintAll();
+        }
+
+        static void PausePrefabAutoSave(double now)
+        {
+            if (!canPausePrefabAutoSave || !EditorSettings.prefabModeAllowAutoSave || !LiveLinkPreview.IsEnabled || EditorApplication.isFocused) return;
+            PrefabStage stage = PrefabStageUtility.GetCurrentPrefabStage();
+            if (stage == null || stage.prefabContentsRoot != Root.gameObject) return;
+            try
+            {
+                // The stage flag keeps manual saves available and leaves the project's Auto Save preference alone.
+                if (autoSavePausedStage == stage)
+                {
+                    if (!(bool)StageAutoSavePause.GetValue(stage)) autoSavePausedStage = null;
+                }
+                else if (!(bool)StageAutoSavePause.GetValue(stage))
+                {
+                    StageAutoSavePause.SetValue(stage, true);
+                    autoSavePausedStage = stage;
+                }
+                resumeAutoSaveAt = now + PrefabAutoSaveDelay;
+            }
+            catch (Exception) { canPausePrefabAutoSave = false; }
+        }
+
+        static void ResumePrefabAutoSave()
+        {
+            PrefabStage stage = autoSavePausedStage;
+            if (stage == null) return;
+            autoSavePausedStage = null;
+            try { StageAutoSavePause.SetValue(stage, false); }
+            catch (Exception) { canPausePrefabAutoSave = false; }
         }
 
         static void OnPrefabSaved(GameObject savedRoot)
@@ -599,6 +640,7 @@ namespace BlenderUnityLive.Editor
         {
             if (EditorApplication.isPlayingOrWillChangePlaymode || EditorApplication.isCompiling) return;
             double now = EditorApplication.timeSinceStartup;
+            if (autoSavePausedStage != null && now >= resumeAutoSaveAt) ResumePrefabAutoSave();
             if (transport == null)
             {
                 if (wantsRunning && CanListenInCurrentContext() && now >= nextListen) Listen();
@@ -633,6 +675,7 @@ namespace BlenderUnityLive.Editor
                     }
                     if (incoming.Kind == LocalTransport.EventKind.Disconnected)
                     {
+                        ResumePrefabAutoSave();
                         LiveLinkPreview.Stop();
                         DiscardStagedPrefab();
                         HasSnapshot = false; hello = false;
@@ -651,6 +694,7 @@ namespace BlenderUnityLive.Editor
                     {
                         LiveLinkPreview.Configure(message.previewEnabled, message.previewWidth, message.previewFps,
                             message.previewQuality, message.previewFormat == "rgba");
+                        if (!message.previewEnabled) ResumePrefabAutoSave();
                         continue;
                     }
                     if (message.type == "ack") { AcceptAck(message.received); continue; }
@@ -782,6 +826,7 @@ namespace BlenderUnityLive.Editor
 
             import = new LiveLinkCodec.ApplyWork(Root, message, RememberRemoteChange, streaming, markers);
             importingMessage = message;
+            if (!message.full) PausePrefabAutoSave(now);
             if (message.full)
             {
                 baseline.Clear();
@@ -883,6 +928,7 @@ namespace BlenderUnityLive.Editor
 
         static void Suspend(string reason, bool send)
         {
+            ResumePrefabAutoSave();
             LiveLinkPreview.Stop();
             DiscardStagedPrefab();
             verifyingRestart = null;

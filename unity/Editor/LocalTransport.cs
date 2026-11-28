@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -137,8 +138,7 @@ namespace BlenderUnityLive.Editor
                     {
                         client = listener.AcceptTcpClient();
                         client.NoDelay = true;
-                        client.SendTimeout = 2000;
-                        client.ReceiveTimeout = 2000;
+                        client.Client.Blocking = false;
                         ClearOutgoing();
                         connected = true;
                     }
@@ -146,27 +146,49 @@ namespace BlenderUnityLive.Editor
                     using (var frame = new MemoryStream())
                     {
                         byte[] buffer = new byte[65536];
-                        NetworkStream stream = client.GetStream();
+                        Socket socket = client.Client;
+                        byte[] writing = null, previewPixels = null;
+                        int written = 0;
+                        var sendTimeout = new Stopwatch();
                         while (running && connected)
                         {
-                            if (outgoing.TryDequeue(out byte[] bytes))
+                            bool progressed = false;
+                            if (writing == null)
                             {
-                                Interlocked.Add(ref outgoingBytes, -bytes.Length);
-                                stream.Write(bytes, 0, bytes.Length);
-                            }
-                            else
-                            {
-                                var preview = Interlocked.Exchange(ref latestPreview, null);
-                                if (preview != null)
+                                if (outgoing.TryDequeue(out writing)) Interlocked.Add(ref outgoingBytes, -writing.Length);
+                                else
                                 {
-                                    stream.Write(preview.Header, 0, preview.Header.Length);
-                                    if (preview.Pixels != null) stream.Write(preview.Pixels, 0, preview.Pixels.Length);
+                                    var preview = Interlocked.Exchange(ref latestPreview, null);
+                                    writing = preview?.Header;
+                                    previewPixels = preview?.Pixels;
                                 }
+                                if (writing != null) sendTimeout.Restart();
                             }
-                            if (client.Client.Poll(1000, SelectMode.SelectRead))
+                            if (writing != null)
                             {
-                                int count = stream.Read(buffer, 0, buffer.Length);
+                                // Keep reading Blender sync packets even when Blender hasn't drained a frame yet.
+                                int sent = socket.Send(writing, written, Math.Min(buffer.Length, writing.Length - written),
+                                    SocketFlags.None, out SocketError sendError);
+                                if (sendError == SocketError.Success && sent > 0)
+                                {
+                                    progressed = true;
+                                    sendTimeout.Restart();
+                                    written += sent;
+                                    if (written == writing.Length)
+                                    {
+                                        writing = previewPixels;
+                                        previewPixels = null;
+                                        written = 0;
+                                    }
+                                }
+                                else if (sendError != SocketError.WouldBlock || sendTimeout.ElapsedMilliseconds >= 2000)
+                                    throw new IOException("Envoi vers Blender interrompu : " + sendError);
+                            }
+                            int count = socket.Receive(buffer, 0, buffer.Length, SocketFlags.None, out SocketError receiveError);
+                            if (receiveError == SocketError.Success)
+                            {
                                 if (count == 0) break;
+                                progressed = true;
                                 int offset = 0;
                                 while (offset < count)
                                 {
@@ -180,8 +202,8 @@ namespace BlenderUnityLive.Editor
                                     offset = newline + 1;
                                 }
                             }
-                            else if (outgoing.IsEmpty && Volatile.Read(ref latestPreview) == null)
-                                Thread.Sleep(2);
+                            else if (receiveError != SocketError.WouldBlock) throw new SocketException((int)receiveError);
+                            if (!progressed) socket.Poll(2000, SelectMode.SelectRead);
                         }
                     }
                 }

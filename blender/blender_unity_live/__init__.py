@@ -44,6 +44,7 @@ _paused = False
 _keymaps = []
 _transform_fields = {"position", "rotation", "scale"}
 MAX_PREVIEW_TRANSFORMS = 128
+PREVIEW_SYNC_WINDOW = 2
 
 
 class SyncConflict(ValueError):
@@ -662,7 +663,8 @@ class Bridge:
 
     def sync(self):
         global _all_geometry_dirty
-        if not self.ready or self.outgoing or self.unsent or len(self.pending) >= 15:
+        limit = PREVIEW_SYNC_WINDOW if self.scene.bul_settings.unity_preview else 15
+        if not self.ready or self.outgoing or self.unsent or len(self.pending) >= limit:
             return
         if self.progressive and (self.full or self.stream is not None or self.stream_end):
             if not self.pending:
@@ -700,7 +702,7 @@ class Bridge:
     def sync_preview_transforms(self, scene, now):
         if (not self.transform_updates or now < self.next_transform or not self.ready or self.full
                 or self.stream is not None or self.stream_end or self.outgoing or self.unsent
-                or len(self.pending) >= 15 or _unit(scene) != self.last_unit):
+                or len(self.pending) >= PREVIEW_SYNC_WINDOW or _unit(scene) != self.last_unit):
             return
         self.next_transform = now + 1 / scene.bul_settings.preview_fps
         updates, self.transform_updates = self.transform_updates, {}
@@ -842,6 +844,9 @@ class Bridge:
                           for record in originals}
         depsgraph = bpy.context.evaluated_depsgraph_get()
         unit = _unit(self.scene)
+        transform_only = (not message.get("full") and not message.get("deleted") and unit == self.last_unit
+                          and all(ident in by_id and ident in self.baseline and fields and fields <= _transform_fields
+                                  for ident, fields in changed_fields.items()))
         records = []
         for original in originals:
             ident = original["id"]
@@ -855,7 +860,12 @@ class Bridge:
                 records.append(original)
                 continue
             previous = self.baseline.get(ident)
-            local = _metadata(obj, ident, ids, depsgraph, unit)
+            if transform_only:
+                parent_id = ids.get(obj.parent, "")
+                local = {"id": ident, "kind": _kind(obj), "parentId": parent_id,
+                         **_object_transform(obj, obj.parent if parent_id else None, depsgraph, unit)}
+            else:
+                local = _metadata(obj, ident, ids, depsgraph, unit)
             changed = {key for key, value in local.items() if key != "id" and
                        (previous is None or previous.get(key) != value)}
             if original.get("mesh") is not None and _kind(obj) == "MESH":
@@ -882,18 +892,19 @@ class Bridge:
                 raise SyncConflict("Conflit avec la suppression de : " + obj.name)
         if message.get("full"):
             delete_ids.update(set(by_id) - incoming_ids)
-        # Validate relationships against unchanged existing ancestors as well.
-        parents = {ident: (obj.parent.get(ID_KEY, "") if obj.parent else "") for ident, obj in by_id.items()}
-        parents.update({record["id"]: record.get("parentId", "") for record in records})
-        finished = set()
-        for start in incoming_ids:
-            path, ident = set(), start
-            while ident in parents and ident not in finished:
-                if ident in path:
-                    raise ValueError("Hiérarchie cyclique reçue")
-                path.add(ident)
-                ident = parents[ident]
-            finished.update(path)
+        if not transform_only:
+            # Validate relationships against unchanged existing ancestors as well.
+            parents = {ident: (obj.parent.get(ID_KEY, "") if obj.parent else "") for ident, obj in by_id.items()}
+            parents.update({record["id"]: record.get("parentId", "") for record in records})
+            finished = set()
+            for start in incoming_ids:
+                path, ident = set(), start
+                while ident in parents and ident not in finished:
+                    if ident in path:
+                        raise ValueError("Hiérarchie cyclique reçue")
+                    path.add(ident)
+                    ident = parents[ident]
+                finished.update(path)
         # Preflight the complete batch before deleting or modifying anything.
         # Blender object datablocks can belong to more than one scene, and
         # replacing/removing one would otherwise affect an unrelated scene.
@@ -908,8 +919,6 @@ class Bridge:
                                  ". Créer une copie propre à cette scène avant la synchronisation.")
         preserve_transform = {ident for ident, mask in changed_fields.items()
                               if ident in by_id and not mask & (_transform_fields | {"parentId", "kind"})}
-        ids = {obj: ident for ident, obj in by_id.items()}
-        depsgraph = bpy.context.evaluated_depsgraph_get()
         for record in records:
             obj = by_id.get(record["id"])
             if not obj or not _controlled_transform(obj):
@@ -917,7 +926,7 @@ class Bridge:
             converting = obj.type != record["kind"] and not (
                 _kind(obj) == record["kind"] and
                 (record["kind"] == "EMPTY" or (record["kind"] == "MESH" and record.get("mesh") is None)))
-            current = _metadata(obj, record["id"], ids, depsgraph, _unit(self.scene))
+            current = _metadata(obj, record["id"], ids, depsgraph, unit)
             if converting or not _same_transform(record, current):
                 raise ValueError("Transformation pilotée par contrainte, driver ou parentage spécial : " +
                                  obj.name + ". Modifier cet objet dans Blender.")
@@ -928,38 +937,46 @@ class Bridge:
                 obj = by_id.pop(ident, None)
                 if obj:
                     bpy.data.objects.remove(obj, do_unlink=True)
-            for record in records:
-                ident = record["id"]
-                obj = by_id.get(ident)
-                previous_obj = obj
-                obj = _ensure_object(self.scene, obj, record)
-                by_id[ident] = obj
-                obj.name = record["name"]
-                obj[ID_KEY] = ident
-                _apply_payload(obj, record, _unit(self.scene))
-                if obj is not previous_obj or record.get("mesh") is not None:
-                    _dirty_objects.add(obj.as_pointer())
+            if not transform_only:
+                for record in records:
+                    ident = record["id"]
+                    previous_obj = by_id.get(ident)
+                    obj = _ensure_object(self.scene, previous_obj, record)
+                    by_id[ident] = obj
+                    obj.name = record["name"]
+                    obj[ID_KEY] = ident
+                    _apply_payload(obj, record, unit)
+                    if obj is not previous_obj or record.get("mesh") is not None:
+                        _dirty_objects.add(obj.as_pointer())
+            identity = Matrix.Identity(4)
             for record in records:
                 obj = by_id[record["id"]]
                 if record["id"] not in preserve_transform:
                     parent = by_id.get(record.get("parentId"))
-                    obj.parent = parent if parent != obj else None
-                    obj.matrix_parent_inverse = Matrix.Identity(4)
+                    if not transform_only:
+                        obj.parent = parent if parent != obj else None
+                    if obj.matrix_parent_inverse != identity:
+                        obj.matrix_parent_inverse = identity
                     p, q, s = record["position"], record["rotation"], record["scale"]
-                    unit = _unit(self.scene)
                     rotation = Quaternion((q[3], -q[0], -q[2], -q[1]))
                     rotation.normalize()
                     obj.rotation_mode = "QUATERNION"
                     obj.location = (p[0] / unit, p[2] / unit, p[1] / unit)
                     obj.rotation_quaternion = rotation
                     obj.scale = (s[0], s[2], s[1])
-                visible = record.get("visible", True)
-                obj.hide_set(not visible)
-                obj.hide_render = not visible
+                if not transform_only:
+                    visible = record.get("visible", True)
+                    obj.hide_set(not visible)
+                    obj.hide_render = not visible
             bpy.context.view_layer.update()
-            # Geometry updates caused by changed dependencies are recorded by
-            # the depsgraph handler. A transform-only delta no longer forces a
-            # complete re-evaluation of every mesh in the Blender scene.
+            if transform_only:
+                graph = bpy.context.evaluated_depsgraph_get()
+                for record in records:
+                    ident = record["id"]
+                    current = _object_transform(by_id[ident], by_id.get(record.get("parentId")), graph, unit)
+                    self.baseline[ident].update((field, current[field]) for field in changed_fields[ident])
+                return
+            # Geometry updates caused by changed dependencies are recorded by the depsgraph handler.
             previous = self.baseline, self.geometry, self.materials
             changed, deleted = self.collect(suppress_ids=delete_ids, suppress_fields=changed_fields)
             if changed or deleted:
