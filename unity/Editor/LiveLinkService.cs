@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net.Sockets;
 using System.Reflection;
 using UnityEditor;
 using UnityEditor.SceneManagement;
@@ -66,6 +67,7 @@ namespace BlenderUnityLive.Editor
 
         public static LiveLinkRoot Root { get; private set; }
         public static bool IsRunning => transport != null;
+        internal static bool IsRetryingListen => wantsRunning && transport == null && nextListen > 0;
         public static bool IsConnected => transport != null && transport.Connected;
         public static bool HasSnapshot { get; private set; }
         public static string LastError { get; private set; }
@@ -151,6 +153,7 @@ namespace BlenderUnityLive.Editor
             StopTransport();
             ResetHistory();
             Root = null;
+            nextListen = 0;
             currentSourceScene = confirmedScene = rejectedScene = PeerName = null;
             LastError = "";
         }
@@ -281,6 +284,7 @@ namespace BlenderUnityLive.Editor
 
         static void Listen()
         {
+            if (transport != null) return;
             try
             {
                 var candidate = new LocalTransport();
@@ -288,14 +292,28 @@ namespace BlenderUnityLive.Editor
                 catch { candidate.Dispose(); throw; }
                 transport = candidate;
                 LastError = "";
+                nextListen = 0;
                 nextTick = 0;
             }
-            catch (Exception ex) { LastError = "Écoute indisponible : " + ex.Message; nextListen = EditorApplication.timeSinceStartup + 2; }
+            catch (Exception ex)
+            {
+                LastError = DescribeListenError(port, ex);
+                nextListen = EditorApplication.timeSinceStartup + 2;
+            }
+        }
+
+        static string DescribeListenError(int port, Exception error)
+        {
+            if (error is SocketException socket && socket.SocketErrorCode == SocketError.AddressAlreadyInUse)
+                return $"Le port local {port} est déjà utilisé. Mettre l’autre liaison Unity en pause ou choisir le même port libre dans Unity et Blender.";
+            return $"Écoute indisponible sur le port local {port}. {error.Message}";
         }
 
         public static void Stop()
         {
+            if (IsRetryingListen) LastError = "";
             wantsRunning = false;
+            nextListen = 0;
             SessionState.SetBool(ResumeKey, false);
             StopTransport();
         }

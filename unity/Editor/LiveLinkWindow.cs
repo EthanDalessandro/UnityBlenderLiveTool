@@ -39,7 +39,7 @@ namespace BlenderUnityLive.Editor
         double nextRepaint;
         void Refresh()
         {
-            if (!LiveLinkService.IsRunning || EditorApplication.timeSinceStartup < nextRepaint) return;
+            if ((!LiveLinkService.IsRunning && !LiveLinkService.IsRetryingListen) || EditorApplication.timeSinceStartup < nextRepaint) return;
             nextRepaint = EditorApplication.timeSinceStartup + .2;
             Repaint();
         }
@@ -69,18 +69,25 @@ namespace BlenderUnityLive.Editor
             }
             else
             {
-                using (new EditorGUI.DisabledScope(LiveLinkService.IsRunning))
+                bool running = LiveLinkService.IsRunning;
+                bool retrying = LiveLinkService.IsRetryingListen;
+                using (new EditorGUI.DisabledScope(running))
                 {
                     port = EditorGUILayout.IntField("Port local", port);
                     interval = EditorGUILayout.Slider("Intervalle (secondes)", interval, .05f, 2f);
                 }
-                if (LiveLinkService.IsRunning)
+                if (!running)
+                {
+                    using (new EditorGUI.DisabledScope(port < 1024 || port > 65535))
+                        if (GUILayout.Button(retrying ? "Réessayer sur ce port" : "Reprendre le lien")) LiveLinkService.Start(port, interval);
+                }
+                if (running || retrying)
                 {
                     if (GUILayout.Button("Mettre le lien en pause")) LiveLinkService.Stop();
                 }
-                else if (GUILayout.Button("Reprendre le lien")) LiveLinkService.Start(port, interval);
                 string state = !LiveLinkService.IsRunning
-                    ? (LiveLinkService.IsSceneAutoConnectSuppressed ? "En pause (scène non liée)" : "En pause")
+                    ? (LiveLinkService.IsRetryingListen ? "Écoute indisponible · réessai automatique"
+                        : LiveLinkService.IsSceneAutoConnectSuppressed ? "En pause (scène non liée)" : "En pause")
                     : LiveLinkService.CanReplaceLink ? "Liaison suspendue"
                     : LiveLinkService.IsStreaming ? "Import progressif…" : LiveLinkService.IsImporting ? "Import dans la scène Unity…" : !LiveLinkService.IsConnected ? "En attente de Blender…"
                     : !LiveLinkService.HasSnapshot ? "Réception de la scène initiale…" : LiveLinkService.IsSending ? "Synchronisation…" : "Synchronisé";
