@@ -10,5 +10,6 @@ namespace BlenderUnityLive
         [HideInInspector] public string sourceSceneId;
         [HideInInspector] public string prefabAssetGuid;
         [HideInInspector] public string prefabContainerId;
+        [HideInInspector] public Transform syncScope;
     }
 }

@@ -64,6 +64,22 @@ namespace BlenderUnityLive.Editor
                         catch (Exception ex) { actionError = ex.Message; actionNotice = ""; }
                     }
                 }
+                if (LiveLinkService.CanPushPendingPrefab)
+                {
+                    if (GUILayout.Button("Lier et envoyer ce Prefab → Blender") &&
+                        EditorUtility.DisplayDialog("Envoyer ce Prefab vers Blender",
+                            "Le contenu du périmètre ouvert dans Blender sera remplacé par ce prefab.\n\nRead/Write Enabled sera activé automatiquement sur les modèles Unity non lisibles.",
+                            "Envoyer vers Blender", "Annuler"))
+                    {
+                        try
+                        {
+                            int enabled = LiveLinkService.LinkCurrentPrefab(pushToBlender: true);
+                            actionError = "";
+                            actionNotice = enabled > 0 ? $"Prefab lié · Read/Write activé automatiquement sur {enabled} modèle(s)." : "";
+                        }
+                        catch (Exception ex) { actionError = ex.Message; actionNotice = ""; }
+                    }
+                }
                 EditorGUILayout.HelpBox(problem ?? "Cliquer ci-dessus pour lier ce prefab à Blender et l'éditer en direct.",
                     problem != null ? MessageType.Warning : MessageType.Info);
             }
@@ -89,6 +105,7 @@ namespace BlenderUnityLive.Editor
                     ? (LiveLinkService.IsRetryingListen ? "Écoute indisponible · réessai automatique"
                         : LiveLinkService.IsSceneAutoConnectSuppressed ? "En pause (scène non liée)" : "En pause")
                     : LiveLinkService.CanReplaceLink ? "Liaison suspendue"
+                    : LiveLinkService.IsPendingPushFromUnity ? (!LiveLinkService.IsConnected ? "Envoi Unity → Blender en attente de Blender…" : "Envoi Unity → Blender…")
                     : LiveLinkService.IsStreaming ? "Import progressif…" : LiveLinkService.IsImporting ? "Import dans la scène Unity…" : !LiveLinkService.IsConnected ? "En attente de Blender…"
                     : !LiveLinkService.HasSnapshot ? "Réception de la scène initiale…" : LiveLinkService.IsSending ? "Synchronisation…" : "Synchronisé";
                 EditorGUILayout.Space();
@@ -116,6 +133,73 @@ namespace BlenderUnityLive.Editor
                 }
                 EditorGUILayout.LabelField("Objets liés", LiveLinkService.LinkedCount.ToString());
                 EditorGUILayout.ObjectField("Racine liée", LiveLinkService.Root, typeof(LiveLinkRoot), true);
+                using (new EditorGUI.DisabledScope(LiveLinkService.IsBusy))
+                {
+                    EditorGUILayout.BeginHorizontal();
+                    Transform currentScope = LiveLinkService.SyncScope;
+                    Transform chosenScope = (Transform)EditorGUILayout.ObjectField(
+                        new GUIContent("Groupe cible",
+                            "Vide : synchronise toute la racine liée. Renseigné : synchronise uniquement les enfants de ce groupe."),
+                        currentScope, typeof(Transform), true);
+                    if (chosenScope != currentScope)
+                    {
+                        try { LiveLinkService.SetSyncScope(chosenScope); actionError = ""; actionNotice = ""; }
+                        catch (Exception ex) { actionError = ex.Message; actionNotice = ""; }
+                    }
+                    using (new EditorGUI.DisabledScope(Selection.activeTransform == null))
+                    {
+                        if (GUILayout.Button("Sélection", GUILayout.Width(68)))
+                        {
+                            try { LiveLinkService.SetSyncScope(Selection.activeTransform); actionError = ""; actionNotice = ""; }
+                            catch (Exception ex) { actionError = ex.Message; actionNotice = ""; }
+                        }
+                    }
+                    using (new EditorGUI.DisabledScope(currentScope == null))
+                    {
+                        if (GUILayout.Button("Tout", GUILayout.Width(42)))
+                        {
+                            try { LiveLinkService.SetSyncScope(null); actionError = ""; actionNotice = ""; }
+                            catch (Exception ex) { actionError = ex.Message; actionNotice = ""; }
+                        }
+                    }
+                    EditorGUILayout.EndHorizontal();
+                }
+                if (LiveLinkService.CanImportFromBlender || LiveLinkService.CanPushToBlender)
+                {
+                    EditorGUILayout.Space();
+                    EditorGUILayout.LabelField("Sens d’intégration", EditorStyles.boldLabel);
+                    EditorGUILayout.BeginHorizontal();
+                    using (new EditorGUI.DisabledScope(!LiveLinkService.CanImportFromBlender))
+                    {
+                        if (GUILayout.Button("Importer Blender → Unity") &&
+                            EditorUtility.DisplayDialog("Importer Blender → Unity",
+                                "Le contenu du groupe cible Unity sera remplacé par le périmètre ouvert dans Blender. Les changements Unity en attente seront perdus.",
+                                "Importer Blender → Unity", "Annuler"))
+                        {
+                            try { LiveLinkService.ReplaceLinkFromBlender(); actionError = ""; actionNotice = ""; }
+                            catch (Exception ex) { actionError = ex.Message; actionNotice = ""; }
+                        }
+                    }
+                    using (new EditorGUI.DisabledScope(!LiveLinkService.CanPushToBlender))
+                    {
+                        if (GUILayout.Button("Envoyer Unity → Blender") &&
+                            EditorUtility.DisplayDialog("Envoyer Unity → Blender",
+                                "Le périmètre synchronisé dans Blender sera remplacé par le groupe cible Unity.\n\nRead/Write Enabled sera activé automatiquement sur les modèles Unity non lisibles.",
+                                "Envoyer Unity → Blender", "Annuler"))
+                        {
+                            try
+                            {
+                                int enabled = LiveLinkService.PushLinkToBlender();
+                                actionError = "";
+                                actionNotice = enabled > 0
+                                    ? $"Envoi Unity → Blender lancé · Read/Write activé automatiquement sur {enabled} modèle(s)."
+                                    : "";
+                            }
+                            catch (Exception ex) { actionError = ex.Message; actionNotice = ""; }
+                        }
+                    }
+                    EditorGUILayout.EndHorizontal();
+                }
                 if (inPrefab)
                 {
                     EditorGUILayout.HelpBox("Mode Prefab actif : les modifications Blender mettent à jour ce prefab en direct. Enregistrer le prefab (Ctrl+S) pour propager aux instances.", MessageType.None);
@@ -134,11 +218,16 @@ namespace BlenderUnityLive.Editor
                     {
                         if (GUILayout.Button("Lier la sélection Unity à Blender"))
                         {
-                            try { LiveLinkService.AdoptSelection(); actionError = ""; actionNotice = ""; }
+                            try
+                            {
+                                int enabled = LiveLinkService.AdoptSelection();
+                                actionError = "";
+                                actionNotice = enabled > 0 ? $"Sélection liée à Blender (Read/Write activé automatiquement sur {enabled} modèle(s))." : "";
+                            }
                             catch (Exception ex) { actionError = ex.Message; actionNotice = ""; }
                         }
                     }
-                    EditorGUILayout.HelpBox("Seuls les descendants de la racine liée sont synchronisés. Créer un objet sous cette racine ou lier la sélection pour l'envoyer à Blender.", MessageType.None);
+                    EditorGUILayout.HelpBox("Seuls les descendants du groupe cible (ou de la racine liée) sont synchronisés. Créer un objet dessous ou lier la sélection pour l'envoyer à Blender.", MessageType.None);
                 }
             }
             using (new EditorGUI.DisabledScope(LiveLinkService.IsBusy))
@@ -149,9 +238,6 @@ namespace BlenderUnityLive.Editor
                     catch (Exception ex) { actionError = ex.Message; actionNotice = ""; }
                 }
             }
-            if (LiveLinkService.CanReplaceLink && GUILayout.Button("Repartir de la scène Blender ouverte") &&
-                EditorUtility.DisplayDialog("Repartir de Blender", "Le contenu de la racine liée sera remplacé par la scène Blender ouverte. Les changements Unity en attente sur cette racine seront perdus.", "Remplacer la racine liée", "Annuler"))
-                LiveLinkService.ReplaceLinkFromBlender();
             if (!string.IsNullOrEmpty(LiveLinkService.LastError)) EditorGUILayout.HelpBox(LiveLinkService.LastError, MessageType.Error);
             if (!string.IsNullOrEmpty(actionError)) EditorGUILayout.HelpBox(actionError, MessageType.Error);
             if (!string.IsNullOrEmpty(actionNotice)) EditorGUILayout.HelpBox(actionNotice, MessageType.Info);

@@ -17,15 +17,139 @@ namespace BlenderUnityLive.Editor
         const string ImportUndo = "Synchroniser le prefab Blender";
         public static bool AssetsDirty => LiveLinkAssetStore.HasDirtyContainers;
 
-        public static Dictionary<string, LiveLinkObject> Discover(LiveLinkRoot root) => Discover(root, true);
+        public static Dictionary<string, LiveLinkObject> Discover(LiveLinkRoot root) => Discover(root, true, false);
 
-        internal static Dictionary<string, LiveLinkObject> Discover(LiveLinkRoot root, bool registerMissing)
+        internal static Transform ActiveRoot(LiveLinkRoot root) =>
+            root == null ? null : (root.syncScope != null ? root.syncScope : root.transform);
+
+        internal static bool HasSyncableChildren(Transform scopeRoot, bool prefab)
+        {
+            if (scopeRoot == null) return false;
+            foreach (Transform child in scopeRoot)
+                if (!child.TryGetComponent<LiveLinkGenerated>(out _) && !IsProtectedBranch(child, prefab))
+                    return true;
+            return false;
+        }
+
+        internal static string ValidateSyncScope(LiveLinkRoot root, Transform scope, bool prefab)
+        {
+            if (root == null || scope == null || scope == root.transform) return null;
+            if (EditorUtility.IsPersistent(scope))
+                return "Le groupe cible doit appartenir à la scène ou au prefab ouvert.";
+            if (scope.gameObject.scene != root.gameObject.scene)
+                return "Le groupe cible doit appartenir à la même scène que la racine liée.";
+            if (scope.TryGetComponent<LiveLinkGenerated>(out _) || scope.TryGetComponent<LiveLinkRoot>(out _))
+                return "Cet objet interne ne peut pas être utilisé comme groupe cible.";
+            if (PrefabUtility.IsPartOfPrefabInstance(scope.gameObject))
+                return "Pour synchroniser un Prefab, ouvrir le Prefab en mode édition (ou décompacter l'instance).";
+            if (prefab && !scope.IsChildOf(root.transform))
+                return "En mode Prefab, le groupe cible doit être un enfant de la racine du Prefab.";
+            for (Transform cursor = scope; cursor != null && cursor != root.transform; cursor = cursor.parent)
+            {
+                if (cursor.TryGetComponent<LiveLinkGenerated>(out _))
+                    return "Cet objet interne ne peut pas être utilisé comme groupe cible.";
+                if (cursor.TryGetComponent<LiveLinkRoot>(out _) || PrefabUtility.IsPartOfPrefabInstance(cursor.gameObject))
+                    return prefab
+                        ? "Le groupe cible se trouve dans une branche Prefab protégée."
+                        : "Pour synchroniser un Prefab, ouvrir le Prefab en mode édition (ou décompacter l'instance).";
+            }
+            return null;
+        }
+
+        internal static int EnsureReadableMeshes(Transform scopeRoot, bool prefab)
+        {
+            if (scopeRoot == null) return 0;
+            var children = new List<Transform>();
+            foreach (Transform child in scopeRoot)
+                if (!child.TryGetComponent<LiveLinkGenerated>(out _) && !IsProtectedBranch(child, prefab))
+                    children.Add(child);
+            return EnsureReadableMeshesCore(children, prefab);
+        }
+
+        internal static int EnsureReadableMeshes(IEnumerable<GameObject> roots, bool prefab)
+        {
+            if (roots == null) return 0;
+            var list = new List<Transform>();
+            foreach (GameObject go in roots)
+                if (go != null) list.Add(go.transform);
+            return EnsureReadableMeshesCore(list, prefab);
+        }
+
+        static int EnsureReadableMeshesCore(IEnumerable<Transform> startTransforms, bool prefab)
+        {
+            var filters = new List<MeshFilter>();
+            var stack = new Stack<Transform>();
+            foreach (Transform t in startTransforms)
+                if (t != null) stack.Push(t);
+
+            var importersToEnable = new List<ModelImporter>();
+            var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            while (stack.Count > 0)
+            {
+                Transform current = stack.Pop();
+                if (current.TryGetComponent<LiveLinkGenerated>(out _) || IsProtectedBranch(current, prefab)) continue;
+                if (current.TryGetComponent<MeshFilter>(out var filter) && filter.sharedMesh != null && !filter.sharedMesh.isReadable)
+                {
+                    filters.Add(filter);
+                    string assetPath = AssetDatabase.GetAssetPath(filter.sharedMesh);
+                    if (!string.IsNullOrEmpty(assetPath) && assetPath.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase) &&
+                        seenPaths.Add(assetPath) && AssetImporter.GetAtPath(assetPath) is ModelImporter importer && !importer.isReadable)
+                        importersToEnable.Add(importer);
+                }
+                foreach (Transform child in current) stack.Push(child);
+            }
+
+            int enabledCount = 0;
+            if (importersToEnable.Count > 0)
+            {
+                using (new AssetDatabase.AssetEditingScope())
+                {
+                    foreach (ModelImporter importer in importersToEnable)
+                    {
+                        try
+                        {
+                            importer.isReadable = true;
+                            importer.SaveAndReimport();
+                            enabledCount++;
+                        }
+                        catch (Exception ex)
+                        {
+                            Debug.LogWarning("Blender Unity Live : impossible d'activer Read/Write sur " + importer.assetPath + " : " + ex.Message);
+                        }
+                    }
+                }
+            }
+
+            var unfixable = new List<string>();
+            foreach (MeshFilter filter in filters)
+            {
+                if (filter == null || filter.sharedMesh == null) continue;
+                if (!filter.sharedMesh.isReadable)
+                    unfixable.Add(filter.gameObject.name);
+                else
+                    LiveLinkMeshCache.Invalidate(filter.sharedMesh);
+            }
+
+            if (unfixable.Count > 0)
+            {
+                string[] sample = unfixable.Distinct().Take(5).ToArray();
+                throw new InvalidOperationException(
+                    "Impossible d'activer Read/Write automatiquement sur : " + string.Join(", ", sample) +
+                    (unfixable.Distinct().Count() > 5 ? "…" : "") +
+                    ". Vérifier les paramètres d'import dans Assets.");
+            }
+            return enabledCount;
+        }
+
+        internal static Dictionary<string, LiveLinkObject> Discover(LiveLinkRoot root, bool registerMissing = true, bool recordUndo = false)
         {
             if (root == null) throw new ArgumentNullException(nameof(root));
             if (registerMissing && !Guid.TryParse(root.linkId, out _)) root.linkId = Guid.NewGuid().ToString("N");
             var result = new Dictionary<string, LiveLinkObject>();
             bool prefab = PrefabStageUtility.GetPrefabStage(root.gameObject) != null;
-            foreach (Transform child in root.transform) DiscoverRecursive(child, root, result, prefab, registerMissing);
+            Transform scopeRoot = ActiveRoot(root);
+            foreach (Transform child in scopeRoot) DiscoverRecursive(child, root, result, prefab, registerMissing, recordUndo);
             return result;
         }
 
@@ -33,24 +157,25 @@ namespace BlenderUnityLive.Editor
             transform.TryGetComponent<LiveLinkRoot>(out _) || (prefab && PrefabUtility.IsPartOfPrefabInstance(transform.gameObject));
 
         static void DiscoverRecursive(Transform transform, LiveLinkRoot root, Dictionary<string, LiveLinkObject> result,
-            bool prefab, bool registerMissing)
+            bool prefab, bool registerMissing, bool recordUndo)
         {
             if (transform.TryGetComponent<LiveLinkGenerated>(out _) || IsProtectedBranch(transform, prefab)) return;
             if (!transform.TryGetComponent<LiveLinkObject>(out var marker))
             {
                 if (!registerMissing) return;
-                marker = transform.gameObject.AddComponent<LiveLinkObject>();
+                marker = recordUndo ? Undo.AddComponent<LiveLinkObject>(transform.gameObject) : transform.gameObject.AddComponent<LiveLinkObject>();
             }
             if (!Guid.TryParse(marker.id, out _) || result.ContainsKey(marker.id))
             {
                 if (!registerMissing) return;
+                if (recordUndo) Undo.RecordObject(marker, ImportUndo);
                 marker.id = Guid.NewGuid().ToString("N");
                 EditorUtility.SetDirty(marker);
                 EditorSceneManager.MarkSceneDirty(root.gameObject.scene);
             }
             result.Add(marker.id, marker);
             if (!prefab) CanonicalizeComponent(transform.gameObject);
-            foreach (Transform child in transform) DiscoverRecursive(child, root, result, prefab, registerMissing);
+            foreach (Transform child in transform) DiscoverRecursive(child, root, result, prefab, registerMissing, recordUndo);
         }
 
         static void CanonicalizeComponent(GameObject go)
@@ -93,11 +218,11 @@ namespace BlenderUnityLive.Editor
             return childObject;
         }
 
-        public static Dictionary<string, RecordState> Capture(LiveLinkRoot root) => Capture(root, true);
+        public static Dictionary<string, RecordState> Capture(LiveLinkRoot root) => Capture(root, true, false);
 
-        internal static Dictionary<string, RecordState> Capture(LiveLinkRoot root, bool registerMissing)
+        internal static Dictionary<string, RecordState> Capture(LiveLinkRoot root, bool registerMissing = true, bool recordUndo = false)
         {
-            var markers = Discover(root, registerMissing);
+            var markers = Discover(root, registerMissing, recordUndo);
             var result = new Dictionary<string, RecordState>(markers.Count);
             var materialCache = new Dictionary<Material, MaterialRecord>();
             foreach (var pair in markers)
@@ -127,7 +252,8 @@ namespace BlenderUnityLive.Editor
                 go.TryGetComponent(out light);
             }
             LiveLinkObject parent = null;
-            if (t.parent != null && t.parent != root.transform) t.parent.TryGetComponent(out parent);
+            Transform scopeRoot = ActiveRoot(root);
+            if (t.parent != null && t.parent != scopeRoot) t.parent.TryGetComponent(out parent);
             bool directParent = parent != null && HasDirectOrientation(parent.gameObject);
             Vector3 position = directParent ? RotateParentOffset(t.parent.localScale, ComponentRotation, t.localPosition) : t.localPosition;
             Quaternion rotation = directParent ? ComponentRotation * t.localRotation : t.localRotation;
@@ -304,6 +430,7 @@ namespace BlenderUnityLive.Editor
             readonly IEnumerator<int> operations;
             readonly LiveLinkAssetStore.ContainerHandle container;
             readonly LiveLinkRoot root;
+            readonly Transform scopeRoot;
             readonly bool prefab;
             readonly Action<ObjectRecord, LiveLinkObject> applied;
             readonly Action beginAssetBatch;
@@ -317,6 +444,7 @@ namespace BlenderUnityLive.Editor
                 ProgressiveState progressive, Dictionary<string, LiveLinkObject> markers, bool transformOnly)
             {
                 this.root = root;
+                scopeRoot = ActiveRoot(root);
                 prefab = PrefabStageUtility.GetPrefabStage(root.gameObject) != null;
                 this.applied = applied;
                 beginAssetBatch = BeginAssetBatch;
@@ -332,7 +460,7 @@ namespace BlenderUnityLive.Editor
                     return;
                 }
                 markers ??= Discover(root, registerMissing: !prefab);
-                Validate(message, markers);
+                Validate(message, markers, scopeRoot);
                 var incoming = message.objects ?? Array.Empty<ObjectRecord>();
                 var removals = new HashSet<string>(message.deleted ?? Array.Empty<string>());
                 if (message.full)
@@ -363,7 +491,7 @@ namespace BlenderUnityLive.Editor
                         state.Palettes.Add(record.materialRef, materials);
                     }
                     LiveLinkObject marker = state.Targets[record.id];
-                    if (marker == null || !marker.transform.IsChildOf(root.transform) ||
+                    if (marker == null || !marker.transform.IsChildOf(scopeRoot) ||
                         !marker.TryGetComponent<MeshFilter>(out var filter) || !marker.TryGetComponent<MeshRenderer>(out var renderer))
                         throw new InvalidOperationException("Un objet Unity a changé pendant l'import. Reprendre depuis la hiérarchie Blender.");
                     ApplyMeshReferences(filter, renderer, mesh, materials, markSceneChanged, false);
@@ -478,13 +606,13 @@ namespace BlenderUnityLive.Editor
                     foreach (var pair in markers)
                     {
                         Transform child = pair.Value.transform;
-                        if (!removals.Contains(pair.Key) && child.parent != root.transform)
+                        if (!removals.Contains(pair.Key) && child.parent != scopeRoot)
                         {
                             var parent = child.parent.GetComponent<LiveLinkObject>();
                             if (parent != null && removals.Contains(parent.id))
                             {
                                 MarkSceneChanged();
-                                Reparent(child, root.transform, true);
+                                Reparent(child, scopeRoot, true);
                             }
                         }
                         yield return 0;
@@ -499,7 +627,7 @@ namespace BlenderUnityLive.Editor
                         {
                             MarkSceneChanged();
                             var go = new GameObject(record.name);
-                            go.transform.SetParent(root.transform, false);
+                            go.transform.SetParent(scopeRoot, false);
                             marker = go.AddComponent<LiveLinkObject>();
                             marker.id = record.id;
                             if (prefab) Undo.RegisterCreatedObjectUndo(go, ImportUndo);
@@ -509,7 +637,7 @@ namespace BlenderUnityLive.Editor
                         {
                             MarkSceneChanged();
                             // Break old links before adding new links, including parent/child reversals.
-                            Reparent(marker.transform, root.transform, false);
+                            Reparent(marker.transform, scopeRoot, false);
                         }
                         if (ParentId(marker) != (record.parentId ?? "")) reparent.Add(record.id);
                         yield return 0;
@@ -530,7 +658,7 @@ namespace BlenderUnityLive.Editor
                     var position = V3(record.position);
                     var rotation = new Quaternion(record.rotation[0], record.rotation[1], record.rotation[2], record.rotation[3]).normalized;
                     if (HasDirectOrientation(marker.gameObject)) rotation *= ComponentRotation;
-                    if (t.parent != root.transform && HasDirectOrientation(t.parent.gameObject))
+                    if (t.parent != scopeRoot && HasDirectOrientation(t.parent.gameObject))
                     {
                         Quaternion inverse = Quaternion.Inverse(ComponentRotation);
                         incomingParents ??= incoming.ToDictionary(item => item.id);
@@ -589,8 +717,8 @@ namespace BlenderUnityLive.Editor
             string ParentId(LiveLinkObject marker)
             {
                 Transform parent = marker.transform.parent;
-                if (parent == root.transform) return "";
-                return parent.GetComponent<LiveLinkObject>()?.id ?? "";
+                if (parent == scopeRoot) return "";
+                return parent != null && parent.TryGetComponent<LiveLinkObject>(out var linked) ? linked.id : "";
             }
 
             public void Dispose() => operations.Dispose();
@@ -867,16 +995,20 @@ namespace BlenderUnityLive.Editor
                 throw new ArgumentException("Données invalides : " + field);
         }
 
-        public static void Validate(SyncMessage message, Dictionary<string, LiveLinkObject> existing)
+        public static void Validate(SyncMessage message, Dictionary<string, LiveLinkObject> existing) =>
+            Validate(message, existing, null);
+
+        internal static void Validate(SyncMessage message, Dictionary<string, LiveLinkObject> existing, Transform scopeRoot)
         {
             if (message == null || message.protocol != 1 || message.type != "sync") throw new ArgumentException("Protocole incompatible.");
             ObjectRecord[] records = message.objects ?? Array.Empty<ObjectRecord>();
             if (records.Length > 100000) throw new ArgumentException("Trop d'objets.");
 
-            static string ParentId(LiveLinkObject marker)
+            string ParentId(LiveLinkObject marker)
             {
-                var parent = marker.transform.parent.GetComponent<LiveLinkObject>();
-                return parent != null ? parent.id : "";
+                Transform parentTransform = marker.transform.parent;
+                if (parentTransform == null || parentTransform == scopeRoot) return "";
+                return parentTransform.TryGetComponent<LiveLinkObject>(out var parent) ? parent.id : "";
             }
 
             // Position, rotation and scale packets keep the same parent. Validate the payload without rebuilding the entire graph.

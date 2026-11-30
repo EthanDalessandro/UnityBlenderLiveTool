@@ -39,6 +39,7 @@ from .preview import (
 
 ID_KEY = "_bul_id"
 SCENE_ID_KEY = "_bul_scene_id"
+COLLECTION_ID_KEY = "_bul_collection_id"
 _bridge = None
 _paused = False
 _keymaps = []
@@ -83,20 +84,66 @@ def _uid(obj, seen):
     return ident
 
 
-def _scene_identity(scene):
-    stored = scene.get(SCENE_ID_KEY)
+def _datablock_identity(block, key, pool):
+    stored = block.get(key)
     if isinstance(stored, str):
         try:
             ident = uuid.UUID(stored).hex
         except ValueError:
             pass
         else:
-            first = next((other for other in bpy.data.scenes if other.get(SCENE_ID_KEY) == stored), scene)
-            if first == scene:
+            first = next((other for other in pool if other.get(key) == stored), block)
+            if first == block:
                 return ident
-    if scene.library is not None:
-        return uuid.uuid5(uuid.NAMESPACE_URL, bpy.path.abspath(scene.library.filepath) + "#" + scene.name).hex
+    if block.library is not None:
+        return uuid.uuid5(uuid.NAMESPACE_URL, bpy.path.abspath(block.library.filepath) + "#" + block.name).hex
     return uuid.uuid4().hex
+
+
+def _collection_in_scene(scene, target):
+    if scene is None or target is None:
+        return False
+    if target == scene.collection:
+        return True
+    stack = list(scene.collection.children)
+    seen = set()
+    while stack:
+        col = stack.pop()
+        uid = col.session_uid
+        if uid in seen:
+            continue
+        seen.add(uid)
+        if col == target:
+            return True
+        stack.extend(col.children)
+    return False
+
+
+def _collection_subtree(root_col):
+    result = set()
+    if root_col is None:
+        return result
+    stack = [root_col]
+    while stack:
+        col = stack.pop()
+        if col in result:
+            continue
+        result.add(col)
+        stack.extend(col.children)
+    return result
+
+
+def _poll_sync_collection(_self, collection):
+    return _collection_in_scene(getattr(bpy.context, "scene", None), collection)
+
+
+def _active_sync_collection(scene):
+    if scene is None:
+        return None
+    col = scene.bul_settings.sync_collection
+    if col is not None and col != scene.collection and _collection_in_scene(scene, col):
+        return col
+    return None
 
 
 def _kind(obj):
@@ -283,11 +330,16 @@ def _metadata(obj, ident, ids, depsgraph, unit, material_cache=None):
 class Bridge:
     def __init__(self, scene):
         self.scene_uid = scene.session_uid
-        self.scene_id = _scene_identity(scene)
+        col = _active_sync_collection(scene)
+        self.sync_collection_uid = col.session_uid if col is not None else None
+        self.base_scene_id = _datablock_identity(scene, SCENE_ID_KEY, bpy.data.scenes)
+        self.collection_id = _datablock_identity(col, COLLECTION_ID_KEY, bpy.data.collections) if col is not None else None
+        self.scene_id = uuid.uuid5(uuid.UUID(self.base_scene_id), self.collection_id).hex if self.collection_id else self.base_scene_id
         self.session = uuid.uuid4().hex
         self.peer_session = None
         self.peer_name = ""
         self.progressive = False
+        self.awaiting_unity_init = False
         self.stream = None
         self.stream_end = 0
         self.preview_request = None
@@ -328,6 +380,17 @@ class Bridge:
                 return scene
         return None
 
+    def _sync_collection(self):
+        if self.sync_collection_uid is None:
+            return None
+        scene = self.scene
+        if scene is None:
+            return None
+        col = scene.bul_settings.sync_collection
+        if col is not None and col.session_uid == self.sync_collection_uid and _collection_in_scene(scene, col):
+            return col
+        return None
+
     def status(self, text):
         scene = self.scene
         if scene is not None:
@@ -344,6 +407,7 @@ class Bridge:
         self.sock = None
         self.ready = False
         self.blocked = False
+        self.awaiting_unity_init = False
         self.preview_request = None
         self.latest_preview = None
         self.transform_updates.clear()
@@ -396,15 +460,18 @@ class Bridge:
             self.status(str(message.get("status") or "Mettre à jour le package Unity.")[:155])
             return
         resume = message.get("resume") is True
+        unity_init = (not resume) and message.get("initialSource") == "unity"
         self.progressive = message.get("progressive") == 1
         if resume:
             if message["session"] != self.peer_session:
                 raise ValueError("La session Unity a changé pendant la reprise")
+            self.awaiting_unity_init = False
             self.acknowledge(message.get("received", 0))
         else:
             self.sequence = self.remote_revision = 0
             self.ack_due = False
-            self.full = True
+            self.full = not unity_init
+            self.awaiting_unity_init = unity_init
             self.stream = None
             self.stream_end = 0
             self.pending.clear()
@@ -415,10 +482,14 @@ class Bridge:
         self.unsent = list(self.pending)
         self.peer_session = message["session"]
         scene = self.scene
-        if scene is not None and scene.library is None and scene.get(SCENE_ID_KEY) != self.scene_id:
-            scene[SCENE_ID_KEY] = self.scene_id
+        if scene is not None and scene.library is None and scene.get(SCENE_ID_KEY) != self.base_scene_id:
+            scene[SCENE_ID_KEY] = self.base_scene_id
+        col = self._sync_collection()
+        if col is not None and col.library is None and self.collection_id and col.get(COLLECTION_ID_KEY) != self.collection_id:
+            col[COLLECTION_ID_KEY] = self.collection_id
         self.ready = True
-        self.status(("Reprise · " if resume else "Import initial · ") + self.peer_name)
+        prefix = "Reprise · " if resume else ("Réception depuis Unity · " if unity_init else "Import initial · ")
+        self.status(prefix + self.peer_name)
 
     def connect(self):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -449,8 +520,10 @@ class Bridge:
                 self.close("En attente de Unity…")
                 return
             self.connecting = False
+            col = self._sync_collection()
+            scene_name = f"{self.scene.name} · {col.name}" if col is not None else self.scene.name
             hello = self.envelope("hello")
-            hello.update(live=1, progressive=1, sceneId=self.scene_id, sceneName=self.scene.name,
+            hello.update(live=1, progressive=1, unityInit=1, sceneId=self.scene_id, sceneName=scene_name,
                          resume=self.peer_session is not None, received=self.remote_revision)
             if self.peer_session is not None:
                 hello["resumeSession"] = self.peer_session
@@ -563,7 +636,10 @@ class Bridge:
 
     def objects(self):
         seen, result = set(), {}
-        for obj in self.scene.objects:
+        scene = self.scene
+        col = self._sync_collection()
+        source = (obj for obj in col.all_objects if scene.objects.get(obj.name) == obj) if col is not None else scene.objects
+        for obj in source:
             if obj.library or obj.is_library_indirect:
                 continue
             ident = _uid(obj, seen)
@@ -664,7 +740,7 @@ class Bridge:
     def sync(self):
         global _all_geometry_dirty
         limit = PREVIEW_SYNC_WINDOW if self.scene.bul_settings.unity_preview else 15
-        if not self.ready or self.outgoing or self.unsent or len(self.pending) >= limit:
+        if not self.ready or self.awaiting_unity_init or self.outgoing or self.unsent or len(self.pending) >= limit:
             return
         if self.progressive and (self.full or self.stream is not None or self.stream_end):
             if not self.pending:
@@ -701,8 +777,9 @@ class Bridge:
 
     def sync_preview_transforms(self, scene, now):
         if (not self.transform_updates or now < self.next_transform or not self.ready or self.full
-                or self.stream is not None or self.stream_end or self.outgoing or self.unsent
-                or len(self.pending) >= PREVIEW_SYNC_WINDOW or _unit(scene) != self.last_unit):
+                or self.awaiting_unity_init or self.stream is not None or self.stream_end
+                or self.outgoing or self.unsent or len(self.pending) >= PREVIEW_SYNC_WINDOW
+                or _unit(scene) != self.last_unit):
             return
         self.next_transform = now + 1 / scene.bul_settings.preview_fps
         updates, self.transform_updates = self.transform_updates, {}
@@ -714,9 +791,16 @@ class Bridge:
             if obj is None or obj.get(ID_KEY) != ident or previous is None or _kind(obj) != previous["kind"]:
                 continue
             parent = obj.parent
-            if parent is not None and (parent.library or scene.objects.get(parent.name) != parent):
+            parent_ident = ""
+            if parent is not None and not parent.library and scene.objects.get(parent.name) == parent:
+                candidate_ident = parent.get(ID_KEY)
+                if isinstance(candidate_ident, str) and candidate_ident in self.baseline:
+                    parent_ident = candidate_ident
+                else:
+                    parent = None
+            else:
                 parent = None
-            if (parent.get(ID_KEY) if parent is not None else "") != previous["parentId"]:
+            if parent_ident != previous["parentId"]:
                 continue
             transform = _object_transform(obj, parent, graph, self.last_unit)
             fields = [key for key, value in transform.items() if value != previous[key]]
@@ -835,6 +919,9 @@ class Bridge:
 
     def apply(self, message):
         global _applying, _all_geometry_dirty
+        initial_unity = self.awaiting_unity_init
+        if initial_unity and not message.get("full"):
+            raise ValueError("Attente de la scène initiale Unity")
         if self.full:
             raise ValueError("Attente de l’envoi initial Blender")
         ids = self.objects()
@@ -844,11 +931,16 @@ class Bridge:
                           for record in originals}
         depsgraph = bpy.context.evaluated_depsgraph_get()
         unit = _unit(self.scene)
-        transform_only = (not message.get("full") and not message.get("deleted") and unit == self.last_unit
+        transform_only = (not initial_unity and not message.get("full") and not message.get("deleted")
+                          and unit == self.last_unit
                           and all(ident in by_id and ident in self.baseline and fields and fields <= _transform_fields
+                                  and (by_id[ident].parent is None or by_id[ident].parent in ids)
                                   for ident, fields in changed_fields.items()))
         records = []
         for original in originals:
+            if initial_unity:
+                records.append(original)
+                continue
             ident = original["id"]
             mask = set(original["fields"]) if "fields" in original else None
             obj = by_id.get(ident)
@@ -884,17 +976,18 @@ class Bridge:
             records.append(merged)
         incoming_ids = {record["id"] for record in records}
         delete_ids = set(message.get("deleted", []))
-        for ident in delete_ids:
-            obj = by_id.get(ident)
-            if obj and (any(ident in fields for fields in self.pending_fields.values()) or
-                        _metadata(obj, ident, ids, depsgraph, unit) != self.baseline.get(ident) or
-                        (_kind(obj) == "MESH" and self.geometry.get(ident) != _mesh_signature(_mesh_record(obj, depsgraph, unit)))):
-                raise SyncConflict("Conflit avec la suppression de : " + obj.name)
+        if not initial_unity:
+            for ident in delete_ids:
+                obj = by_id.get(ident)
+                if obj and (any(ident in fields for fields in self.pending_fields.values()) or
+                            _metadata(obj, ident, ids, depsgraph, unit) != self.baseline.get(ident) or
+                            (_kind(obj) == "MESH" and self.geometry.get(ident) != _mesh_signature(_mesh_record(obj, depsgraph, unit)))):
+                    raise SyncConflict("Conflit avec la suppression de : " + obj.name)
         if message.get("full"):
             delete_ids.update(set(by_id) - incoming_ids)
         if not transform_only:
             # Validate relationships against unchanged existing ancestors as well.
-            parents = {ident: (obj.parent.get(ID_KEY, "") if obj.parent else "") for ident, obj in by_id.items()}
+            parents = {ident: (obj.parent.get(ID_KEY, "") if obj.parent in ids else "") for ident, obj in by_id.items()}
             parents.update({record["id"]: record.get("parentId", "") for record in records})
             finished = set()
             for start in incoming_ids:
@@ -931,17 +1024,24 @@ class Bridge:
                 raise ValueError("Transformation pilotée par contrainte, driver ou parentage spécial : " +
                                  obj.name + ". Modifier cet objet dans Blender.")
             preserve_transform.add(record["id"])
+        target_col = self._sync_collection()
+        subtree = _collection_subtree(target_col) if target_col is not None else None
         _applying = True
         try:
             for ident in delete_ids:
                 obj = by_id.pop(ident, None)
                 if obj:
-                    bpy.data.objects.remove(obj, do_unlink=True)
+                    if subtree is not None and any(col not in subtree for col in obj.users_collection):
+                        for col in list(obj.users_collection):
+                            if col in subtree:
+                                col.objects.unlink(obj)
+                    else:
+                        bpy.data.objects.remove(obj, do_unlink=True)
             if not transform_only:
                 for record in records:
                     ident = record["id"]
                     previous_obj = by_id.get(ident)
-                    obj = _ensure_object(self.scene, previous_obj, record)
+                    obj = _ensure_object(self.scene, previous_obj, record, target_col)
                     by_id[ident] = obj
                     obj.name = record["name"]
                     obj[ID_KEY] = ident
@@ -976,6 +1076,12 @@ class Bridge:
                     current = _object_transform(by_id[ident], by_id.get(record.get("parentId")), graph, unit)
                     self.baseline[ident].update((field, current[field]) for field in changed_fields[ident])
                 return
+            if initial_unity:
+                self.collect(suppress_ids=delete_ids, suppress_fields=changed_fields)
+                self.awaiting_unity_init = False
+                self.status("Synchronisé · " + self.peer_name)
+                self.ui_dirty = True
+                return
             # Geometry updates caused by changed dependencies are recorded by the depsgraph handler.
             previous = self.baseline, self.geometry, self.materials
             changed, deleted = self.collect(suppress_ids=delete_ids, suppress_fields=changed_fields)
@@ -993,7 +1099,7 @@ class Bridge:
             _applying = False
 
 
-def _ensure_object(scene, obj, record):
+def _ensure_object(scene, obj, record, target_collection=None):
     kind = record["kind"]
     if obj and obj.type == kind:
         return obj
@@ -1021,12 +1127,14 @@ def _ensure_object(scene, obj, record):
             child.matrix_world = world
         bpy.data.objects.remove(obj, do_unlink=True)
     else:
-        collection = bpy.data.collections.get("Blender Unity Live")
+        collection = target_collection
         if collection is None:
-            collection = bpy.data.collections.new("Blender Unity Live")
-            scene.collection.children.link(collection)
-        elif collection.name not in scene.collection.children:
-            scene.collection.children.link(collection)
+            collection = bpy.data.collections.get("Blender Unity Live")
+            if collection is None:
+                collection = bpy.data.collections.new("Blender Unity Live")
+                scene.collection.children.link(collection)
+            elif collection.name not in scene.collection.children:
+                scene.collection.children.link(collection)
         collection.objects.link(replacement)
     return replacement
 
@@ -1126,7 +1234,7 @@ def _depsgraph_changed(scene, depsgraph):
             if track_transforms and update.is_updated_transform:
                 obj = data.original
                 ident = obj.get(ID_KEY)
-                if isinstance(ident, str) and ident and (ident in _bridge.transform_updates
+                if isinstance(ident, str) and ident in _bridge.baseline and (ident in _bridge.transform_updates
                         or len(_bridge.transform_updates) < MAX_PREVIEW_TRANSFORMS):
                     _bridge.transform_updates[ident] = obj.name
         elif isinstance(data, (bpy.types.Mesh, bpy.types.Curve, bpy.types.MetaBall)):
@@ -1157,9 +1265,12 @@ def _timer():
     scene = getattr(bpy.context, "scene", None)
     if _paused or scene is None:
         return .25
-    if _bridge and scene.session_uid != _bridge.scene_uid:
+    col = _active_sync_collection(scene)
+    col_uid = col.session_uid if col is not None else None
+    if _bridge and (scene.session_uid != _bridge.scene_uid or col_uid != _bridge.sync_collection_uid):
+        reason = "Changement de périmètre…" if scene.session_uid == _bridge.scene_uid else "Arrêté"
         try:
-            _bridge.close()
+            _bridge.close(reason)
         finally:
             _bridge = None
     if not _bridge:
@@ -1217,6 +1328,9 @@ class BUL_Settings(bpy.types.PropertyGroup):
     port: IntProperty(name="Port local", default=9876, min=1024, max=65535)
     rate: IntProperty(name="Mises à jour / seconde", default=10, min=1, max=30)
     status: StringProperty(name="État", default="Arrêté")
+    sync_collection: PointerProperty(name="Collection synchronisée", type=bpy.types.Collection,
+        poll=_poll_sync_collection,
+        description="Synchroniser uniquement les objets de cette collection (et ses sous-collections). Vide : toute la scène")
     geometry_collection: PointerProperty(name="Collection modélisée", type=bpy.types.Collection,
         description="Limiter l’envoi des retouches de maillage à cette collection. Vide : toute la scène")
     unity_preview: BoolProperty(name="Aperçu caméra Unity", default=False,
@@ -1434,6 +1548,7 @@ class BUL_PT_panel(bpy.types.Panel):
         column.enabled = _paused
         column.prop(settings, "port")
         layout.prop(settings, "rate")
+        layout.prop(settings, "sync_collection")
         layout.prop(settings, "geometry_collection")
         layout.prop(settings, "unity_preview")
         if settings.unity_preview:

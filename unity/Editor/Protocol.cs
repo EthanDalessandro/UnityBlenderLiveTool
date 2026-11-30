@@ -11,6 +11,8 @@ namespace BlenderUnityLive.Editor
         public string session;
         public int live;
         public int progressive;
+        public int unityInit;
+        public string initialSource;
         public string phase;
         public int meshTotal;
         public bool previewEnabled;

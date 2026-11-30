@@ -23,7 +23,9 @@ namespace BlenderUnityLive.Editor
             if ((LiveLinkService.IsImporting || LiveLinkService.IsStreaming) && LiveLinkService.Root == source)
                 return "Attendre la fin de l’import avant de créer la copie.";
             if (source.transform.childCount == 0)
-                return "La racine ne contient encore aucun objet à copier.";
+                return source.syncScope != null && !source.syncScope.IsChildOf(source.transform)
+                    ? "Le groupe cible est hors de la racine : créer un prefab directement depuis ce groupe."
+                    : "La racine ne contient encore aucun objet à copier.";
             return null;
         }
 

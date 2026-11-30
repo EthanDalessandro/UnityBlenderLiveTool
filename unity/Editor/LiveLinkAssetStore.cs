@@ -200,6 +200,8 @@ namespace BlenderUnityLive.Editor
             // Prefab Auto Save can run for a transform change with no orphaned sub-assets.
             var usedInRoot = new HashSet<Object>();
             CollectUsedAssetsInHierarchy(root.gameObject, usedInRoot);
+            if (root.syncScope != null && !root.syncScope.IsChildOf(root.transform))
+                CollectUsedAssetsInHierarchy(root.syncScope.gameObject, usedInRoot);
             var unused = AssetDatabase.LoadAllAssetsAtPath(handle.AssetPath)
                 .Where(sub => sub != null && (sub is Mesh || sub is Material) && !usedInRoot.Contains(sub))
                 .ToList();

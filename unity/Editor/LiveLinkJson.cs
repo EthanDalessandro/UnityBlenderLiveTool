@@ -63,6 +63,8 @@ namespace BlenderUnityLive.Editor
             b.Append(",\"session\":"); String(b, message.session);
             if (message.live != 0) b.Append(",\"live\":").Append(message.live);
             if (message.progressive != 0) b.Append(",\"progressive\":").Append(message.progressive);
+            if (message.unityInit != 0) b.Append(",\"unityInit\":").Append(message.unityInit);
+            if (message.initialSource != null) { b.Append(",\"initialSource\":"); String(b, message.initialSource); }
             if (message.phase != null) { b.Append(",\"phase\":"); String(b, message.phase); }
             if (message.meshTotal != 0) b.Append(",\"meshTotal\":").Append(message.meshTotal);
             if (message.type == "preview_request") b.Append(",\"previewEnabled\":").Append(message.previewEnabled ? "true" : "false");
