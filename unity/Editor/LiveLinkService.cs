@@ -41,6 +41,7 @@ namespace BlenderUnityLive.Editor
         static string rejectedScene;
         static string confirmedScene;
         static bool pendingPushFromUnity;
+        static bool pendingPushReplace = true;
         static Transform lastValidatedScope;
         static bool scopeWasAssigned;
         static PrefabStage inspectedStage;
@@ -171,6 +172,7 @@ namespace BlenderUnityLive.Editor
             Root = null;
             nextListen = 0;
             pendingPushFromUnity = false;
+            pendingPushReplace = true;
             lastValidatedScope = null;
             scopeWasAssigned = false;
             currentSourceScene = confirmedScene = rejectedScene = PeerName = null;
@@ -489,7 +491,7 @@ namespace BlenderUnityLive.Editor
             if (transport == null && wantsRunning && !EditorApplication.isPlayingOrWillChangePlaymode && CanListenInCurrentContext()) Listen();
         }
 
-        public static int LinkCurrentPrefab(bool pushToBlender = false)
+        public static int LinkCurrentPrefab(bool pushToBlender = false, bool replaceBlender = true)
         {
             if (IsBusy)
                 throw new InvalidOperationException("Attendre la fin du mode Play, de la compilation ou de la synchronisation.");
@@ -530,7 +532,11 @@ namespace BlenderUnityLive.Editor
             SessionState.SetBool(ResumeKey, true);
             ResetContextForTargetChange();
             Root = root;
-            if (pushToBlender) pendingPushFromUnity = true;
+            if (pushToBlender)
+            {
+                pendingPushFromUnity = true;
+                pendingPushReplace = replaceBlender;
+            }
             Listen();
             return enabledCount;
         }
@@ -608,6 +614,7 @@ namespace BlenderUnityLive.Editor
             ResetHistory();
             rejectedScene = confirmedScene = null;
             pendingPushFromUnity = false;
+            pendingPushReplace = true;
             lastValidatedScope = scope;
             scopeWasAssigned = scope != null;
             LastError = "";
@@ -619,11 +626,12 @@ namespace BlenderUnityLive.Editor
             string target = rejectedScene ?? currentSourceScene;
             if (target == null) return;
             pendingPushFromUnity = false;
+            pendingPushReplace = true;
             confirmedScene = target;
             transport?.Disconnect();
         }
 
-        public static int PushLinkToBlender()
+        public static int PushLinkToBlender(bool replaceBlender = true)
         {
             if (IsBusy)
                 throw new InvalidOperationException("Attendre la fin du mode Play, de la compilation ou de la synchronisation.");
@@ -634,6 +642,7 @@ namespace BlenderUnityLive.Editor
             int enabledCount = LiveLinkCodec.EnsureReadableMeshes(scopeRoot, prefab: IsInPrefabMode);
 
             pendingPushFromUnity = true;
+            pendingPushReplace = replaceBlender;
             confirmedScene = null;
             rejectedScene = null;
             LastError = "";
@@ -999,7 +1008,9 @@ namespace BlenderUnityLive.Editor
 
             if (pendingPushFromUnity)
             {
+                bool replaceBlender = pendingPushReplace;
                 pendingPushFromUnity = false;
+                pendingPushReplace = true;
                 if (message.unityInit != 1)
                 {
                     LastError = "Mettre à jour le module Blender pour envoyer une scène Unity vers Blender.";
@@ -1015,7 +1026,7 @@ namespace BlenderUnityLive.Editor
                 {
                     session = session,
                     sequence = 1,
-                    full = true,
+                    full = replaceBlender,
                     objects = fresh.Values.Select(state => state.Record).ToArray(),
                     deleted = Array.Empty<string>()
                 };
@@ -1035,7 +1046,7 @@ namespace BlenderUnityLive.Editor
                 reply.resume = false;
                 reply.session = session;
                 reply.received = 0;
-                reply.initialSource = "unity";
+                reply.initialSource = replaceBlender ? "unity" : "unity_add";
                 baseline = fresh;
                 sequence = 1;
                 pending = serialized;

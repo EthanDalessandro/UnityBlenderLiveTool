@@ -44,6 +44,26 @@ namespace BlenderUnityLive.Editor
             Repaint();
         }
 
+        static bool ConfirmPushMode(string title, out bool replaceBlender)
+        {
+            int choice = EditorUtility.DisplayDialogComplex(
+                title,
+                "Comment intégrer les objets Unity dans le périmètre ouvert de Blender ?\n\n" +
+                "• Ajouter : conserve les objets déjà présents dans Blender et ajoute ceux d'Unity sans les renvoyer vers Unity.\n" +
+                "• Écraser : remplace tout le périmètre synchronisé de Blender par Unity.\n\n" +
+                "Read/Write Enabled sera activé automatiquement sur les modèles Unity non lisibles.",
+                "Ajouter (conserver Blender)",
+                "Annuler",
+                "Écraser Blender");
+            if (choice == 1)
+            {
+                replaceBlender = true;
+                return false;
+            }
+            replaceBlender = choice == 2;
+            return true;
+        }
+
         void OnGUI()
         {
             EditorGUILayout.LabelField("Blender ↔ Unity", EditorStyles.boldLabel);
@@ -67,13 +87,11 @@ namespace BlenderUnityLive.Editor
                 if (LiveLinkService.CanPushPendingPrefab)
                 {
                     if (GUILayout.Button("Lier et envoyer ce Prefab → Blender") &&
-                        EditorUtility.DisplayDialog("Envoyer ce Prefab vers Blender",
-                            "Le contenu du périmètre ouvert dans Blender sera remplacé par ce prefab.\n\nRead/Write Enabled sera activé automatiquement sur les modèles Unity non lisibles.",
-                            "Envoyer vers Blender", "Annuler"))
+                        ConfirmPushMode("Envoyer ce Prefab vers Blender", out bool replaceBlender))
                     {
                         try
                         {
-                            int enabled = LiveLinkService.LinkCurrentPrefab(pushToBlender: true);
+                            int enabled = LiveLinkService.LinkCurrentPrefab(pushToBlender: true, replaceBlender: replaceBlender);
                             actionError = "";
                             actionNotice = enabled > 0 ? $"Prefab lié · Read/Write activé automatiquement sur {enabled} modèle(s)." : "";
                         }
@@ -183,13 +201,11 @@ namespace BlenderUnityLive.Editor
                     using (new EditorGUI.DisabledScope(!LiveLinkService.CanPushToBlender))
                     {
                         if (GUILayout.Button("Envoyer Unity → Blender") &&
-                            EditorUtility.DisplayDialog("Envoyer Unity → Blender",
-                                "Le périmètre synchronisé dans Blender sera remplacé par le groupe cible Unity.\n\nRead/Write Enabled sera activé automatiquement sur les modèles Unity non lisibles.",
-                                "Envoyer Unity → Blender", "Annuler"))
+                            ConfirmPushMode("Envoyer Unity → Blender", out bool replaceBlender))
                         {
                             try
                             {
-                                int enabled = LiveLinkService.PushLinkToBlender();
+                                int enabled = LiveLinkService.PushLinkToBlender(replaceBlender: replaceBlender);
                                 actionError = "";
                                 actionNotice = enabled > 0
                                     ? $"Envoi Unity → Blender lancé · Read/Write activé automatiquement sur {enabled} modèle(s)."

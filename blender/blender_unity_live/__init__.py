@@ -340,6 +340,8 @@ class Bridge:
         self.peer_name = ""
         self.progressive = False
         self.awaiting_unity_init = False
+        self.awaiting_unity_add = False
+        self.excluded_ids = set()
         self.stream = None
         self.stream_end = 0
         self.preview_request = None
@@ -408,6 +410,7 @@ class Bridge:
         self.ready = False
         self.blocked = False
         self.awaiting_unity_init = False
+        self.awaiting_unity_add = False
         self.preview_request = None
         self.latest_preview = None
         self.transform_updates.clear()
@@ -460,18 +463,23 @@ class Bridge:
             self.status(str(message.get("status") or "Mettre à jour le package Unity.")[:155])
             return
         resume = message.get("resume") is True
-        unity_init = (not resume) and message.get("initialSource") == "unity"
+        initial_source = message.get("initialSource")
+        unity_init = (not resume) and initial_source in {"unity", "unity_add"}
+        unity_add = unity_init and initial_source == "unity_add"
         self.progressive = message.get("progressive") == 1
         if resume:
             if message["session"] != self.peer_session:
                 raise ValueError("La session Unity a changé pendant la reprise")
             self.awaiting_unity_init = False
+            self.awaiting_unity_add = False
             self.acknowledge(message.get("received", 0))
         else:
             self.sequence = self.remote_revision = 0
             self.ack_due = False
             self.full = not unity_init
             self.awaiting_unity_init = unity_init
+            self.awaiting_unity_add = unity_add
+            self.excluded_ids.clear()
             self.stream = None
             self.stream_end = 0
             self.pending.clear()
@@ -488,7 +496,7 @@ class Bridge:
         if col is not None and col.library is None and self.collection_id and col.get(COLLECTION_ID_KEY) != self.collection_id:
             col[COLLECTION_ID_KEY] = self.collection_id
         self.ready = True
-        prefix = "Reprise · " if resume else ("Réception depuis Unity · " if unity_init else "Import initial · ")
+        prefix = "Reprise · " if resume else ("Ajout depuis Unity · " if unity_add else ("Réception depuis Unity · " if unity_init else "Import initial · "))
         self.status(prefix + self.peer_name)
 
     def connect(self):
@@ -641,6 +649,8 @@ class Bridge:
         source = (obj for obj in col.all_objects if scene.objects.get(obj.name) == obj) if col is not None else scene.objects
         for obj in source:
             if obj.library or obj.is_library_indirect:
+                continue
+            if self.excluded_ids and obj.get(ID_KEY) in self.excluded_ids:
                 continue
             ident = _uid(obj, seen)
             if ident:
@@ -920,8 +930,11 @@ class Bridge:
     def apply(self, message):
         global _applying, _all_geometry_dirty
         initial_unity = self.awaiting_unity_init
-        if initial_unity and not message.get("full"):
+        initial_add = initial_unity and self.awaiting_unity_add
+        if initial_unity and not initial_add and not message.get("full"):
             raise ValueError("Attente de la scène initiale Unity")
+        if initial_add and message.get("full"):
+            raise ValueError("Envoi d'ajout Unity invalide")
         if self.full:
             raise ValueError("Attente de l’envoi initial Blender")
         ids = self.objects()
@@ -1077,8 +1090,13 @@ class Bridge:
                     self.baseline[ident].update((field, current[field]) for field in changed_fields[ident])
                 return
             if initial_unity:
+                if initial_add:
+                    self.excluded_ids = set(by_id) - incoming_ids
+                else:
+                    self.excluded_ids.clear()
                 self.collect(suppress_ids=delete_ids, suppress_fields=changed_fields)
                 self.awaiting_unity_init = False
+                self.awaiting_unity_add = False
                 self.status("Synchronisé · " + self.peer_name)
                 self.ui_dirty = True
                 return
