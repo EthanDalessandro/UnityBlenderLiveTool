@@ -40,6 +40,7 @@ namespace BlenderUnityLive.Editor
         static string currentSourceScene;
         static string rejectedScene;
         static string confirmedScene;
+        static bool awaitingDirection;
         static bool pendingPushFromUnity;
         static bool pendingPushReplace = true;
         static Transform lastValidatedScope;
@@ -71,6 +72,8 @@ namespace BlenderUnityLive.Editor
 
         public static LiveLinkRoot Root { get; private set; }
         public static Transform SyncScope => Root != null ? Root.syncScope : null;
+        internal static bool IsScopeSingleObject => LiveLinkCodec.IncludeScopeSelf(Root);
+        internal static int ScopeObjectCount => Root == null ? 0 : LiveLinkCodec.CountScopeObjects(Root, LiveLinkCodec.ActiveRoot(Root), IsInPrefabMode);
         public static bool IsRunning => transport != null;
         internal static bool IsRetryingListen => wantsRunning && transport == null && nextListen > 0;
         public static bool IsConnected => transport != null && transport.Connected;
@@ -80,6 +83,7 @@ namespace BlenderUnityLive.Editor
         public static bool IsImporting => import != null;
         public static bool IsStreaming => streaming != null;
         internal static bool IsBusy => EditorApplication.isPlayingOrWillChangePlaymode || EditorApplication.isCompiling || IsImporting || IsStreaming;
+        internal static bool IsAwaitingDirection => awaitingDirection;
         internal static bool IsPendingPushFromUnity => pendingPushFromUnity;
         public static int MeshesImported => streaming?.Applied.Count ?? 0;
         public static int MeshTotal => streaming?.Total ?? 0;
@@ -89,10 +93,8 @@ namespace BlenderUnityLive.Editor
         public static int Port => port;
         public static float Interval => interval;
         public static string PeerName { get; private set; }
-        public static bool CanReplaceLink => rejectedScene != null;
         internal static bool CanImportFromBlender => !IsBusy && (rejectedScene != null || (IsConnected && HasSnapshot && currentSourceScene != null));
-        internal static bool CanPushToBlender => !IsBusy && (!IsInPrefabMode || IsPrefabLinked) && (rejectedScene != null || IsConnected || IsRunning || CanListenInCurrentContext());
-        internal static bool CanPushPendingPrefab => IsInPrefabMode && !IsPrefabLinked && !IsBusy && PrefabLinkProblem == null && HasPrefabChildren();
+        internal static bool CanPushToBlender => !IsBusy && (!IsInPrefabMode || IsPrefabLinked);
         public static bool IsInPrefabMode => PrefabStageUtility.GetCurrentPrefabStage() != null;
         public static string CurrentPrefabName
         {
@@ -150,13 +152,6 @@ namespace BlenderUnityLive.Editor
             return !suppressSceneAutoConnect || HasSceneRoot();
         }
 
-        static bool HasPrefabChildren()
-        {
-            PrefabStage stage = PrefabStageUtility.GetCurrentPrefabStage();
-            return stage != null && stage.prefabContentsRoot != null &&
-                LiveLinkCodec.HasSyncableChildren(stage.prefabContentsRoot.transform, prefab: true);
-        }
-
         static string TargetName()
         {
             PrefabStage stage = PrefabStageUtility.GetCurrentPrefabStage();
@@ -171,6 +166,7 @@ namespace BlenderUnityLive.Editor
             ResetHistory();
             Root = null;
             nextListen = 0;
+            awaitingDirection = false;
             pendingPushFromUnity = false;
             pendingPushReplace = true;
             lastValidatedScope = null;
@@ -491,7 +487,7 @@ namespace BlenderUnityLive.Editor
             if (transport == null && wantsRunning && !EditorApplication.isPlayingOrWillChangePlaymode && CanListenInCurrentContext()) Listen();
         }
 
-        public static int LinkCurrentPrefab(bool pushToBlender = false, bool replaceBlender = true)
+        public static void LinkCurrentPrefab()
         {
             if (IsBusy)
                 throw new InvalidOperationException("Attendre la fin du mode Play, de la compilation ou de la synchronisation.");
@@ -506,39 +502,23 @@ namespace BlenderUnityLive.Editor
             if (!ValidPrefabTransform(stage))
                 throw new InvalidOperationException("La racine du prefab doit avoir position 0, rotation 0, échelle 1 pour être liée à Blender.");
 
-            if (!pushToBlender &&
-                stage.prefabContentsRoot.GetComponent<LiveLinkRoot>() == null &&
+            if (stage.prefabContentsRoot.GetComponent<LiveLinkRoot>() == null &&
                 stage.prefabContentsRoot.TryGetComponent<MeshFilter>(out _) &&
                 stage.prefabContentsRoot.transform.childCount == 0 &&
                 !EditorUtility.DisplayDialog("Lier ce Prefab à Blender",
                     "La racine de ce prefab contient déjà un MeshFilter. Les objets synchronisés depuis Blender seront ajoutés comme enfants de cette racine.\n\nContinuer ?",
                     "Lier", "Annuler"))
-                return 0;
+                return;
 
-            LiveLinkRoot existingRoot = stage.prefabContentsRoot.GetComponent<LiveLinkRoot>();
-            int enabledCount = 0;
-            if (pushToBlender)
-            {
-                Transform scopeRoot = existingRoot != null
-                    ? LiveLinkCodec.ActiveRoot(existingRoot)
-                    : stage.prefabContentsRoot.transform;
-                enabledCount = LiveLinkCodec.EnsureReadableMeshes(scopeRoot, prefab: true);
-            }
-
-            LiveLinkRoot root = existingRoot != null ? existingRoot : Undo.AddComponent<LiveLinkRoot>(stage.prefabContentsRoot);
+            LiveLinkRoot root = stage.prefabContentsRoot.GetComponent<LiveLinkRoot>();
+            if (root == null) root = Undo.AddComponent<LiveLinkRoot>(stage.prefabContentsRoot);
             BindPrefabIdentity(stage, root);
 
             wantsRunning = true;
             SessionState.SetBool(ResumeKey, true);
             ResetContextForTargetChange();
             Root = root;
-            if (pushToBlender)
-            {
-                pendingPushFromUnity = true;
-                pendingPushReplace = replaceBlender;
-            }
             Listen();
-            return enabledCount;
         }
 
         internal static bool ConfirmAndUnlinkCurrentPrefab()
@@ -613,6 +593,7 @@ namespace BlenderUnityLive.Editor
             StopTransport();
             ResetHistory();
             rejectedScene = confirmedScene = null;
+            awaitingDirection = false;
             pendingPushFromUnity = false;
             pendingPushReplace = true;
             lastValidatedScope = scope;
@@ -625,6 +606,7 @@ namespace BlenderUnityLive.Editor
         {
             string target = rejectedScene ?? currentSourceScene;
             if (target == null) return;
+            awaitingDirection = false;
             pendingPushFromUnity = false;
             pendingPushReplace = true;
             confirmedScene = target;
@@ -639,8 +621,10 @@ namespace BlenderUnityLive.Editor
             GetOrCreateRoot();
             ValidateRoot();
             Transform scopeRoot = LiveLinkCodec.ActiveRoot(Root);
-            int enabledCount = LiveLinkCodec.EnsureReadableMeshes(scopeRoot, prefab: IsInPrefabMode);
+            int enabledCount = LiveLinkCodec.EnsureReadableMeshes(scopeRoot, prefab: IsInPrefabMode,
+                includeSelf: LiveLinkCodec.IncludeScopeSelf(Root));
 
+            awaitingDirection = false;
             pendingPushFromUnity = true;
             pendingPushReplace = replaceBlender;
             confirmedScene = null;
@@ -950,7 +934,8 @@ namespace BlenderUnityLive.Editor
                 ObjectRecord[] records = message.objects ?? Array.Empty<ObjectRecord>();
                 var previous = verifyingRestart;
                 verifyingRestart = null;
-                LiveLinkCodec.Validate(message, LiveLinkCodec.Discover(Root, registerMissing: false), LiveLinkCodec.ActiveRoot(Root));
+                LiveLinkCodec.Validate(message, LiveLinkCodec.Discover(Root, registerMissing: false),
+                    LiveLinkCodec.ActiveRoot(Root), LiveLinkCodec.IncludeScopeSelf(Root));
                 var geometry = new Dictionary<MeshRecord, string>();
                 if (!PrefabMatchesSnapshot(previous) || records.Length != previous.Count || records.Select(record => record?.id).Distinct().Count() != records.Length ||
                     records.Any(record => record?.id == null || !previous.TryGetValue(record.id, out var state) ||
@@ -1073,24 +1058,23 @@ namespace BlenderUnityLive.Editor
             }
             if (!replace && rejectedScene == message.sceneId)
             {
-                reply.status = LastError ?? "Liaison suspendue.";
+                reply.status = awaitingDirection
+                    ? "Connecté · Choisir le sens dans Unity"
+                    : (LastError ?? "Liaison suspendue.");
                 transport.Send(LiveLinkJson.Serialize(reply));
                 return;
             }
-            Transform scopeRoot = LiveLinkCodec.ActiveRoot(Root);
-            bool existingContent = Root.syncScope != null
-                ? LiveLinkCodec.HasSyncableChildren(scopeRoot, prefab)
-                : (prefab ? LiveLinkCodec.Discover(Root, registerMissing: false).Count != 0 : Root.transform.childCount != 0);
-            if (!resume && !replace && restart == null && existingContent && !(sameSession && !hasHistory))
+            if (!resume && !replace && restart == null)
             {
                 rejectedScene = message.sceneId;
-                LastError = sameSource ? "Historique indisponible. Le contenu Unity reste en place."
-                    : "Une autre scène Blender est ouverte. Le contenu Unity reste en place.";
-                reply.status = LastError;
+                awaitingDirection = true;
+                LastError = "";
+                reply.status = "Connecté · Choisir le sens dans Unity";
                 transport.Send(LiveLinkJson.Serialize(reply));
                 return;
             }
 
+            awaitingDirection = false;
             rejectedScene = confirmedScene = null;
             if (!resume)
             {
@@ -1134,6 +1118,7 @@ namespace BlenderUnityLive.Editor
             LiveLinkPreview.Stop();
             DiscardStagedPrefab();
             verifyingRestart = null;
+            awaitingDirection = false;
             rejectedScene = currentSourceScene;
             LastError = string.IsNullOrEmpty(reason) ? "Liaison suspendue." : reason;
             HasSnapshot = false;
@@ -1156,6 +1141,7 @@ namespace BlenderUnityLive.Editor
                 (message.deleted?.Length ?? 0) != 0) return null;
 
             Transform scopeRoot = LiveLinkCodec.ActiveRoot(Root);
+            bool includeSelf = LiveLinkCodec.IncludeScopeSelf(Root);
             var markers = new Dictionary<string, LiveLinkObject>(objects.Length);
             foreach (ObjectRecord record in objects)
             {
@@ -1164,18 +1150,22 @@ namespace BlenderUnityLive.Editor
                 LiveLinkObject marker = state.Marker;
                 if (marker == null || marker.id != record.id) return null;
                 Transform current = marker.transform;
-                Transform parent = current.parent;
-                if (parent == null) return null;
                 string parentId = "";
-                if (parent != scopeRoot)
+                if (!includeSelf || current != scopeRoot)
                 {
-                    if (!parent.TryGetComponent<LiveLinkObject>(out var linkedParent)) return null;
-                    parentId = linkedParent.id;
+                    Transform parent = current.parent;
+                    if (parent == null) return null;
+                    if (includeSelf || parent != scopeRoot)
+                    {
+                        if (!parent.TryGetComponent<LiveLinkObject>(out var linkedParent)) return null;
+                        parentId = linkedParent.id;
+                    }
                 }
                 if (parentId != (record.parentId ?? "")) return null;
 
                 // Recheck the live ancestor chain. A cached reference may have been moved under a nested Prefab or outside the link.
-                while (current != scopeRoot)
+                Transform stopAt = includeSelf ? scopeRoot.parent : scopeRoot;
+                while (current != stopAt)
                 {
                     if (current == null || LiveLinkCodec.IsProtectedBranch(current, prefab: true) ||
                         current.TryGetComponent<LiveLinkGenerated>(out _) || !current.TryGetComponent<LiveLinkObject>(out var linked) ||
@@ -1183,6 +1173,7 @@ namespace BlenderUnityLive.Editor
                         return null;
                     if (markers.ContainsKey(linked.id)) break;
                     markers.Add(linked.id, linked);
+                    if (includeSelf && current == scopeRoot) break;
                     current = current.parent;
                 }
             }

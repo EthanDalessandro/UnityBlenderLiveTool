@@ -22,13 +22,30 @@ namespace BlenderUnityLive.Editor
         internal static Transform ActiveRoot(LiveLinkRoot root) =>
             root == null ? null : (root.syncScope != null ? root.syncScope : root.transform);
 
-        internal static bool HasSyncableChildren(Transform scopeRoot, bool prefab)
+        internal static bool HasDirectSyncComponent(Transform t) =>
+            t != null && (t.TryGetComponent<MeshFilter>(out _) || t.TryGetComponent<Camera>(out _) || t.TryGetComponent<Light>(out _));
+
+        internal static bool IncludeScopeSelf(LiveLinkRoot root) =>
+            root != null && root.syncScope != null && root.syncScope != root.transform && HasDirectSyncComponent(root.syncScope);
+
+        internal static int CountScopeObjects(LiveLinkRoot root, Transform scope, bool prefab)
         {
-            if (scopeRoot == null) return false;
-            foreach (Transform child in scopeRoot)
-                if (!child.TryGetComponent<LiveLinkGenerated>(out _) && !IsProtectedBranch(child, prefab))
-                    return true;
-            return false;
+            if (scope == null) return 0;
+            var stack = new Stack<Transform>();
+            if (root != null && scope != root.transform && HasDirectSyncComponent(scope))
+                stack.Push(scope);
+            else
+                foreach (Transform child in scope)
+                    stack.Push(child);
+            int count = 0;
+            while (stack.Count > 0)
+            {
+                Transform current = stack.Pop();
+                if (current.TryGetComponent<LiveLinkGenerated>(out _) || IsProtectedBranch(current, prefab)) continue;
+                count++;
+                foreach (Transform child in current) stack.Push(child);
+            }
+            return count;
         }
 
         internal static string ValidateSyncScope(LiveLinkRoot root, Transform scope, bool prefab)
@@ -56,9 +73,10 @@ namespace BlenderUnityLive.Editor
             return null;
         }
 
-        internal static int EnsureReadableMeshes(Transform scopeRoot, bool prefab)
+        internal static int EnsureReadableMeshes(Transform scopeRoot, bool prefab, bool includeSelf = false)
         {
             if (scopeRoot == null) return 0;
+            if (includeSelf) return EnsureReadableMeshesCore(new[] { scopeRoot }, prefab);
             var children = new List<Transform>();
             foreach (Transform child in scopeRoot)
                 if (!child.TryGetComponent<LiveLinkGenerated>(out _) && !IsProtectedBranch(child, prefab))
@@ -149,7 +167,11 @@ namespace BlenderUnityLive.Editor
             var result = new Dictionary<string, LiveLinkObject>();
             bool prefab = PrefabStageUtility.GetPrefabStage(root.gameObject) != null;
             Transform scopeRoot = ActiveRoot(root);
-            foreach (Transform child in scopeRoot) DiscoverRecursive(child, root, result, prefab, registerMissing, recordUndo);
+            if (IncludeScopeSelf(root))
+                DiscoverRecursive(scopeRoot, root, result, prefab, registerMissing, recordUndo);
+            else
+                foreach (Transform child in scopeRoot)
+                    DiscoverRecursive(child, root, result, prefab, registerMissing, recordUndo);
             return result;
         }
 
@@ -253,7 +275,12 @@ namespace BlenderUnityLive.Editor
             }
             LiveLinkObject parent = null;
             Transform scopeRoot = ActiveRoot(root);
-            if (t.parent != null && t.parent != scopeRoot) t.parent.TryGetComponent(out parent);
+            bool includeSelf = IncludeScopeSelf(root);
+            if (includeSelf)
+            {
+                if (t != scopeRoot && t.parent != null) t.parent.TryGetComponent(out parent);
+            }
+            else if (t.parent != null && t.parent != scopeRoot) t.parent.TryGetComponent(out parent);
             bool directParent = parent != null && HasDirectOrientation(parent.gameObject);
             Vector3 position = directParent ? RotateParentOffset(t.parent.localScale, ComponentRotation, t.localPosition) : t.localPosition;
             Quaternion rotation = directParent ? ComponentRotation * t.localRotation : t.localRotation;
@@ -307,8 +334,16 @@ namespace BlenderUnityLive.Editor
         }
 
         static void ValidateOwnership(LiveLinkRoot root, Dictionary<string, LiveLinkObject> markers,
-            ObjectRecord[] incoming, HashSet<string> removals, bool prefab)
+            ObjectRecord[] incoming, HashSet<string> removals, bool prefab, Transform scopeRoot, bool includeSelf)
         {
+            if (includeSelf)
+            {
+                if (scopeRoot.TryGetComponent<LiveLinkObject>(out var scopeMarker) && removals.Contains(scopeMarker.id))
+                    throw new ArgumentException("L'objet ciblé « " + scopeRoot.name + " » ne peut pas être remplacé par des objets Blender différents. Utiliser « Envoyer Unity → Blender » d'abord, ou cibler un groupe parent.");
+                foreach (ObjectRecord record in incoming)
+                    if (markers.TryGetValue(record.id, out var target) && target.transform == scopeRoot && !string.IsNullOrEmpty(record.parentId))
+                        throw new ArgumentException("L'objet ciblé « " + scopeRoot.name + " » ne peut pas devenir l'enfant d'un autre objet.");
+            }
             if (prefab && incoming.Any(record => !markers.ContainsKey(record.id)))
             {
                 var protectedIds = new HashSet<string>(root.GetComponentsInChildren<LiveLinkObject>(true)
@@ -431,6 +466,7 @@ namespace BlenderUnityLive.Editor
             readonly LiveLinkAssetStore.ContainerHandle container;
             readonly LiveLinkRoot root;
             readonly Transform scopeRoot;
+            readonly bool includeSelf;
             readonly bool prefab;
             readonly Action<ObjectRecord, LiveLinkObject> applied;
             readonly Action beginAssetBatch;
@@ -445,6 +481,7 @@ namespace BlenderUnityLive.Editor
             {
                 this.root = root;
                 scopeRoot = ActiveRoot(root);
+                includeSelf = IncludeScopeSelf(root);
                 prefab = PrefabStageUtility.GetPrefabStage(root.gameObject) != null;
                 this.applied = applied;
                 beginAssetBatch = BeginAssetBatch;
@@ -460,7 +497,7 @@ namespace BlenderUnityLive.Editor
                     return;
                 }
                 markers ??= Discover(root, registerMissing: !prefab);
-                Validate(message, markers, scopeRoot);
+                Validate(message, markers, scopeRoot, includeSelf);
                 var incoming = message.objects ?? Array.Empty<ObjectRecord>();
                 var removals = new HashSet<string>(message.deleted ?? Array.Empty<string>());
                 if (message.full)
@@ -469,7 +506,7 @@ namespace BlenderUnityLive.Editor
                     foreach (string id in markers.Keys)
                         if (!retained.Contains(id)) removals.Add(id);
                 }
-                ValidateOwnership(root, markers, incoming, removals, prefab);
+                ValidateOwnership(root, markers, incoming, removals, prefab, scopeRoot, includeSelf);
                 if (incoming.Any(record => record.kind == "MESH" && (record.mesh != null || record.materials?.Length > 0)))
                     container = LiveLinkAssetStore.EnsureContainer(root);
                 Total = incoming.Length + removals.Count;
@@ -606,6 +643,7 @@ namespace BlenderUnityLive.Editor
                     foreach (var pair in markers)
                     {
                         Transform child = pair.Value.transform;
+                        if (includeSelf && child == scopeRoot) continue;
                         if (!removals.Contains(pair.Key) && child.parent != scopeRoot)
                         {
                             var parent = child.parent.GetComponent<LiveLinkObject>();
@@ -658,7 +696,8 @@ namespace BlenderUnityLive.Editor
                     var position = V3(record.position);
                     var rotation = new Quaternion(record.rotation[0], record.rotation[1], record.rotation[2], record.rotation[3]).normalized;
                     if (HasDirectOrientation(marker.gameObject)) rotation *= ComponentRotation;
-                    if (t.parent != scopeRoot && HasDirectOrientation(t.parent.gameObject))
+                    bool hasSyncedParent = includeSelf ? (t != scopeRoot && t.parent != null) : (t.parent != scopeRoot);
+                    if (hasSyncedParent && HasDirectOrientation(t.parent.gameObject))
                     {
                         Quaternion inverse = Quaternion.Inverse(ComponentRotation);
                         incomingParents ??= incoming.ToDictionary(item => item.id);
@@ -716,9 +755,10 @@ namespace BlenderUnityLive.Editor
 
             string ParentId(LiveLinkObject marker)
             {
+                if (includeSelf && marker.transform == scopeRoot) return "";
                 Transform parent = marker.transform.parent;
-                if (parent == scopeRoot) return "";
-                return parent != null && parent.TryGetComponent<LiveLinkObject>(out var linked) ? linked.id : "";
+                if (parent == null || (!includeSelf && parent == scopeRoot)) return "";
+                return parent.TryGetComponent<LiveLinkObject>(out var linked) ? linked.id : "";
             }
 
             public void Dispose() => operations.Dispose();
@@ -996,9 +1036,9 @@ namespace BlenderUnityLive.Editor
         }
 
         public static void Validate(SyncMessage message, Dictionary<string, LiveLinkObject> existing) =>
-            Validate(message, existing, null);
+            Validate(message, existing, null, false);
 
-        internal static void Validate(SyncMessage message, Dictionary<string, LiveLinkObject> existing, Transform scopeRoot)
+        internal static void Validate(SyncMessage message, Dictionary<string, LiveLinkObject> existing, Transform scopeRoot, bool includeSelf = false)
         {
             if (message == null || message.protocol != 1 || message.type != "sync") throw new ArgumentException("Protocole incompatible.");
             ObjectRecord[] records = message.objects ?? Array.Empty<ObjectRecord>();
@@ -1006,8 +1046,10 @@ namespace BlenderUnityLive.Editor
 
             string ParentId(LiveLinkObject marker)
             {
-                Transform parentTransform = marker.transform.parent;
-                if (parentTransform == null || parentTransform == scopeRoot) return "";
+                Transform t = marker.transform;
+                if (includeSelf && t == scopeRoot) return "";
+                Transform parentTransform = t.parent;
+                if (parentTransform == null || (!includeSelf && parentTransform == scopeRoot)) return "";
                 return parentTransform.TryGetComponent<LiveLinkObject>(out var parent) ? parent.id : "";
             }
 

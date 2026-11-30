@@ -400,7 +400,7 @@ class Bridge:
                 scene.bul_settings.status = text
                 self.ui_dirty = True
 
-    def close(self, reason="Arrêté"):
+    def close(self, reason="Arrêté", retry_delay=2):
         if self.sock:
             try:
                 self.sock.close()
@@ -419,7 +419,7 @@ class Bridge:
         self.connecting = False
         self.outgoing.clear()
         self.frames = Frames()
-        self.next_connect = time.monotonic() + 2
+        self.next_connect = time.monotonic() + retry_delay
         self.status(reason)
 
     def queue(self, message):
@@ -1306,8 +1306,11 @@ def _timer():
         bridge.flush()
         bridge.display_preview(scene)
     except (OSError, ValueError, RuntimeError, ReferenceError, TypeError, KeyError, OverflowError) as error:
-        print("[Blender Unity Live]", type(error).__name__, error)
-        bridge.close("Erreur : " + str(error)[:160])
+        if isinstance(error, ConnectionError) and (bridge.ready or bridge.blocked):
+            bridge.close("Reconnexion à Unity…", retry_delay=0.25)
+        else:
+            print("[Blender Unity Live]", type(error).__name__, error)
+            bridge.close("Erreur : " + str(error)[:160])
     now = time.monotonic()
     active_scene = bridge.scene
     if bridge.preview_dirty:
