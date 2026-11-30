@@ -1279,6 +1279,15 @@ namespace BlenderUnityLive.Editor
                 if (!captureMaterials) current.Record.materials = previous.Record.materials;
                 current.Record.fields = null;
             }
+            if (importingMessage.phase != "geometry" && LiveLinkCodec.IncludeScopeSelf(Root) &&
+                marker.transform != LiveLinkCodec.ActiveRoot(Root) && string.IsNullOrEmpty(incoming.parentId) &&
+                incoming.position != null)
+            {
+                current.Record.parentId = "";
+                current.Record.position = incoming.position;
+                current.Record.rotation = incoming.rotation;
+                current.Record.scale = incoming.scale;
+            }
             baseline[incoming.id] = current;
         }
 

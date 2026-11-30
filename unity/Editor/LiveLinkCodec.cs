@@ -677,7 +677,8 @@ namespace BlenderUnityLive.Editor
                             // Break old links before adding new links, including parent/child reversals.
                             Reparent(marker.transform, scopeRoot, false);
                         }
-                        if (ParentId(marker) != (record.parentId ?? "")) reparent.Add(record.id);
+                        if (!string.IsNullOrEmpty(record.parentId) && ParentId(marker) != record.parentId)
+                            reparent.Add(record.id);
                         yield return 0;
                     }
                 }
@@ -691,13 +692,14 @@ namespace BlenderUnityLive.Editor
                     if (reparent?.Contains(record.id) == true)
                     {
                         MarkSceneChanged();
-                        Reparent(t, markers[record.parentId].transform, false);
+                        Transform targetParent = string.IsNullOrEmpty(record.parentId) ? scopeRoot : markers[record.parentId].transform;
+                        Reparent(t, targetParent, false);
                     }
                     var position = V3(record.position);
                     var rotation = new Quaternion(record.rotation[0], record.rotation[1], record.rotation[2], record.rotation[3]).normalized;
                     if (HasDirectOrientation(marker.gameObject)) rotation *= ComponentRotation;
                     bool hasSyncedParent = includeSelf ? (t != scopeRoot && t.parent != null) : (t.parent != scopeRoot);
-                    if (hasSyncedParent && HasDirectOrientation(t.parent.gameObject))
+                    if (hasSyncedParent && !string.IsNullOrEmpty(record.parentId) && HasDirectOrientation(t.parent.gameObject))
                     {
                         Quaternion inverse = Quaternion.Inverse(ComponentRotation);
                         incomingParents ??= incoming.ToDictionary(item => item.id);
@@ -707,7 +709,17 @@ namespace BlenderUnityLive.Editor
                         rotation = inverse * rotation;
                     }
                     var scale = V3(record.scale);
-                    if (!t.localPosition.Equals(position) || !t.localRotation.Equals(rotation) || !t.localScale.Equals(scale))
+                    if (includeSelf && t != scopeRoot && string.IsNullOrEmpty(record.parentId))
+                    {
+                        MarkSceneChanged();
+                        RecordChange(t, prefab);
+                        Reparent(t, scopeRoot.parent, false);
+                        t.SetLocalPositionAndRotation(position, rotation);
+                        t.localScale = scale;
+                        Reparent(t, scopeRoot, true);
+                        EditorUtility.SetDirty(t);
+                    }
+                    else if (!t.localPosition.Equals(position) || !t.localRotation.Equals(rotation) || !t.localScale.Equals(scale))
                     {
                         MarkSceneChanged();
                         RecordChange(t, prefab);
