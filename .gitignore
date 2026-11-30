@@ -10,3 +10,5 @@ Thumbs.db
 .idea/
 *.csproj
 *.sln
+# Instructions agent (locales, non publiées)
+AGENTS.md
