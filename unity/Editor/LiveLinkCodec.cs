@@ -22,6 +22,15 @@ namespace BlenderUnityLive.Editor
         internal static Transform ActiveRoot(LiveLinkRoot root) =>
             root == null ? null : (root.syncScope != null ? root.syncScope : root.transform);
 
+        internal static Matrix4x4 ScopeFrameMatrix(LiveLinkRoot root)
+        {
+            if (root == null) return Matrix4x4.identity;
+            Transform scope = ActiveRoot(root);
+            if (IncludeScopeSelf(root))
+                return scope.parent != null ? scope.parent.localToWorldMatrix : Matrix4x4.identity;
+            return scope.localToWorldMatrix;
+        }
+
         internal static bool HasDirectSyncComponent(Transform t) =>
             t != null && (t.TryGetComponent<MeshFilter>(out _) || t.TryGetComponent<Camera>(out _) || t.TryGetComponent<Light>(out _));
 

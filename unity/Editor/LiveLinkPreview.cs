@@ -14,6 +14,7 @@ namespace BlenderUnityLive.Editor
 {
     internal static class LiveLinkPreview
     {
+        static readonly Quaternion ComponentRotation = Quaternion.Euler(90, 0, 0);
         const long RawBytesPerSecond = 64L * 1024 * 1024;
         const int SynchronousFps = 15;
         const int ReadbackFailureLimit = 2;
@@ -261,6 +262,62 @@ namespace BlenderUnityLive.Editor
             Scene renderScene = stage != null ? stage.scene : sourceScene;
             if (sceneViewMirror.scene != renderScene) sceneViewMirror.scene = renderScene;
             return sceneViewMirror;
+        }
+
+        internal static void ApplyViewportCamera(SyncMessage message, Matrix4x4 frame)
+        {
+            if (!enabled || SelectedCamera != null || EditorApplication.isFocused || message == null) return;
+            if (!Finite(message.viewPosition, 3) || !Finite(message.viewRotation, 4) ||
+                float.IsNaN(message.viewDistance) || float.IsInfinity(message.viewDistance) ||
+                float.IsNaN(message.viewFov) || float.IsInfinity(message.viewFov) ||
+                float.IsNaN(message.viewOrthoSize) || float.IsInfinity(message.viewOrthoSize))
+                return;
+
+            Quaternion rawRot = new Quaternion(message.viewRotation[0], message.viewRotation[1],
+                message.viewRotation[2], message.viewRotation[3]);
+            float sqr = rawRot.x * rawRot.x + rawRot.y * rawRot.y + rawRot.z * rawRot.z + rawRot.w * rawRot.w;
+            if (sqr < 1e-10f) return;
+            rawRot = new Quaternion(rawRot.x, rawRot.y, rawRot.z, rawRot.w).normalized;
+
+            SceneView view = SceneView.lastActiveSceneView;
+            if (view == null && SceneView.sceneViews.Count > 0) view = SceneView.sceneViews[0] as SceneView;
+            if (view == null) return;
+
+            Vector3 localPos = new Vector3(message.viewPosition[0], message.viewPosition[1], message.viewPosition[2]);
+            Quaternion localRot = rawRot * ComponentRotation;
+            Vector3 worldPos = frame.MultiplyPoint3x4(localPos);
+            Vector3 forward = frame.MultiplyVector(localRot * Vector3.forward);
+            Vector3 up = frame.MultiplyVector(localRot * Vector3.up);
+            if (forward.sqrMagnitude < 1e-10f || up.sqrMagnitude < 1e-10f) return;
+
+            Quaternion worldRot = Quaternion.LookRotation(forward.normalized, up.normalized);
+            float frameScale = Mathf.Max(1e-4f, frame.lossyScale.magnitude / Mathf.Sqrt(3f));
+            float distance = Mathf.Clamp(message.viewDistance * frameScale, 0.01f, 1e6f);
+
+            view.orthographic = message.viewOrthographic;
+            view.rotation = worldRot;
+            if (!message.viewOrthographic)
+            {
+                float fov = Mathf.Clamp(message.viewFov > 1f ? message.viewFov : 60f, 5f, 170f);
+                if (view.cameraSettings != null) view.cameraSettings.fieldOfView = fov;
+                view.size = Mathf.Max(0.01f, distance * Mathf.Sin(fov * 0.5f * Mathf.Deg2Rad));
+            }
+            else
+            {
+                float orthoSize = Mathf.Clamp(message.viewOrthoSize * frameScale, 0.01f, 1e6f);
+                view.size = orthoSize;
+            }
+            float actualDistance = view.cameraDistance > 0.001f ? view.cameraDistance : distance;
+            view.pivot = worldPos + (worldRot * Vector3.forward) * actualDistance;
+            view.Repaint();
+        }
+
+        static bool Finite(float[] values, int expected)
+        {
+            if (values == null || values.Length != expected) return false;
+            for (int i = 0; i < expected; i++)
+                if (float.IsNaN(values[i]) || float.IsInfinity(values[i])) return false;
+            return true;
         }
 
         static void PrepareTarget(CaptureBuffer capture, int w, int h, bool requestMsaa)

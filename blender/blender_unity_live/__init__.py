@@ -345,6 +345,11 @@ class Bridge:
         self.stream = None
         self.stream_end = 0
         self.preview_request = None
+        self.preview_camera_supported = False
+        self.last_preview_camera = None
+        self.next_preview_camera = 0
+        self.viewport_fingerprints = {}
+        self.active_viewport_ptr = 0
         self.blocked = False
         self.sequence = 0
         self.remote_revision = 0
@@ -412,6 +417,11 @@ class Bridge:
         self.awaiting_unity_init = False
         self.awaiting_unity_add = False
         self.preview_request = None
+        self.preview_camera_supported = False
+        self.last_preview_camera = None
+        self.next_preview_camera = 0
+        self.viewport_fingerprints.clear()
+        self.active_viewport_ptr = 0
         self.latest_preview = None
         self.transform_updates.clear()
         if preview.scene_uid == self.scene_uid:
@@ -467,6 +477,7 @@ class Bridge:
         unity_init = (not resume) and initial_source in {"unity", "unity_add"}
         unity_add = unity_init and initial_source == "unity_add"
         self.progressive = message.get("progressive") == 1
+        self.preview_camera_supported = message.get("previewCamera") == 1
         if resume:
             if message["session"] != self.peer_session:
                 raise ValueError("La session Unity a changé pendant la reprise")
@@ -822,6 +833,91 @@ class Bridge:
         if changed:
             self.queue_sync(dict(self.envelope("sync"), full=False, objects=changed, deleted=[]))
             self.baseline.update(baseline)
+
+    def _active_view_3d(self, scene):
+        wm = getattr(bpy.context, "window_manager", None)
+        if wm is None:
+            return None
+        candidates = []
+        changed_ptr = 0
+        for window in wm.windows:
+            if window.scene != scene or window.screen is None:
+                continue
+            for area in window.screen.areas:
+                if area.type != "VIEW_3D":
+                    continue
+                space = area.spaces.active
+                rv3d = getattr(space, "region_3d", None) if space is not None else None
+                if rv3d is None:
+                    continue
+                ptr = area.as_pointer()
+                fp = (
+                    tuple(round(float(v), 5) for v in rv3d.view_location),
+                    round(float(rv3d.view_distance), 5),
+                    tuple(round(float(v), 6) for v in rv3d.view_rotation),
+                    rv3d.view_perspective,
+                    round(float(rv3d.window_matrix[1][1]), 5),
+                )
+                if self.viewport_fingerprints.get(ptr) != fp:
+                    changed_ptr = ptr
+                self.viewport_fingerprints[ptr] = fp
+                candidates.append((ptr, area.width * area.height, rv3d))
+        if not candidates:
+            self.viewport_fingerprints.clear()
+            self.active_viewport_ptr = 0
+            return None
+        valid_ptrs = {ptr for ptr, _, _ in candidates}
+        for ptr in list(self.viewport_fingerprints):
+            if ptr not in valid_ptrs:
+                del self.viewport_fingerprints[ptr]
+        if changed_ptr:
+            self.active_viewport_ptr = changed_ptr
+        elif self.active_viewport_ptr not in valid_ptrs:
+            self.active_viewport_ptr = max(candidates, key=lambda item: item[1])[0]
+        return next(rv3d for ptr, _, rv3d in candidates if ptr == self.active_viewport_ptr)
+
+    def sync_preview_camera(self, scene, now):
+        settings = scene.bul_settings
+        if not settings.unity_preview or not settings.sync_viewport_camera:
+            self.last_preview_camera = None
+            return
+        if not self.ready or not self.preview_camera_supported or self.outgoing or now < self.next_preview_camera:
+            return
+        rv3d = self._active_view_3d(scene)
+        if rv3d is None:
+            return
+        try:
+            view_inv = rv3d.view_matrix.inverted()
+        except ValueError:
+            return
+        unit = _unit(scene)
+        pos_b = view_inv.translation
+        rot_b = view_inv.to_quaternion()
+        pos_u = (round(float(pos_b.x) * unit, 5), round(float(pos_b.z) * unit, 5), round(float(pos_b.y) * unit, 5))
+        rot_u = (round(-float(rot_b.x), 6), round(-float(rot_b.z), 6), round(-float(rot_b.y), 6), round(float(rot_b.w), 6))
+        is_ortho = not rv3d.is_perspective
+        distance = round(max(0.01, float(rv3d.view_distance) * unit), 5)
+        m11 = abs(float(rv3d.window_matrix[1][1]))
+        if is_ortho:
+            fov = 60.0
+            ortho_size = round(max(0.01, (1.0 / max(1e-5, m11)) * unit), 5)
+        else:
+            fov = round(max(5.0, min(170.0, math.degrees(2.0 * math.atan(1.0 / max(1e-5, m11))))), 3)
+            ortho_size = round(max(0.01, distance * 0.5), 5)
+        state = (pos_u, rot_u, distance, fov, ortho_size, is_ortho)
+        if state == self.last_preview_camera:
+            return
+        self.last_preview_camera = state
+        self.next_preview_camera = now + 1 / max(5, settings.preview_fps)
+        self.queue(dict(
+            self.envelope("preview_camera"),
+            viewPosition=list(pos_u),
+            viewRotation=list(rot_u),
+            viewDistance=distance,
+            viewFov=fov,
+            viewOrthoSize=ortho_size,
+            viewOrthographic=is_ortho,
+        ))
 
     def start_stream(self):
         global _all_geometry_dirty
@@ -1303,6 +1399,7 @@ def _timer():
             bridge.sync()
         elif scene.bul_settings.unity_preview:
             bridge.sync_preview_transforms(scene, now)
+        bridge.sync_preview_camera(scene, now)
         bridge.flush()
         bridge.display_preview(scene)
     except (OSError, ValueError, RuntimeError, ReferenceError, TypeError, KeyError, OverflowError) as error:
@@ -1356,6 +1453,8 @@ class BUL_Settings(bpy.types.PropertyGroup):
         description="Limiter l’envoi des retouches de maillage à cette collection. Vide : toute la scène")
     unity_preview: BoolProperty(name="Aperçu caméra Unity", default=False,
         description="Afficher le rendu de la caméra Unity dans Blender")
+    sync_viewport_camera: BoolProperty(name="Suivre la vue 3D Blender", default=False,
+        description="Synchroniser la vue Scene Unity avec la Vue 3D Blender en direct (si aucune caméra fixe n’est verrouillée dans Unity)")
     preview_mode: EnumProperty(
         name="Mode d’aperçu",
         items=[
@@ -1574,6 +1673,7 @@ class BUL_PT_panel(bpy.types.Panel):
         layout.prop(settings, "unity_preview")
         if settings.unity_preview:
             layout.prop(settings, "preview_mode", text="Mode")
+            layout.prop(settings, "sync_viewport_camera")
             layout.prop(settings, "preview_width")
             row = layout.row(align=True)
             row.prop(settings, "preview_fps")

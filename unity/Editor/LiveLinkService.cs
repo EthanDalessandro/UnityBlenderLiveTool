@@ -820,6 +820,11 @@ namespace BlenderUnityLive.Editor
                         if (!message.previewEnabled) ResumePrefabAutoSave();
                         continue;
                     }
+                    if (message.type == "preview_camera")
+                    {
+                        LiveLinkPreview.ApplyViewportCamera(message, LiveLinkCodec.ScopeFrameMatrix(Root));
+                        continue;
+                    }
                     if (message.type == "ack") { AcceptAck(message.received); continue; }
                     if (message.type == "notice") { Suspend(message.status, send: false); continue; }
                     if (rejectedScene != null && !HasSnapshot) continue;
@@ -965,7 +970,7 @@ namespace BlenderUnityLive.Editor
 
         static void AcceptHello(SyncMessage message)
         {
-            var reply = new SyncMessage { type = "hello", session = session, live = 1, progressive = 1, sceneName = TargetName() };
+            var reply = new SyncMessage { type = "hello", session = session, live = 1, progressive = 1, previewCamera = 1, sceneName = TargetName() };
             string previousSource = currentSourceScene;
             currentSourceScene = message.sceneId;
             if (message.live != 1 || !Guid.TryParse(message.sceneId, out _))

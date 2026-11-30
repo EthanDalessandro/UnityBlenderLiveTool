@@ -13,6 +13,13 @@ namespace BlenderUnityLive.Editor
         public int progressive;
         public int unityInit;
         public string initialSource;
+        public int previewCamera;
+        public float[] viewPosition;
+        public float[] viewRotation;
+        public float viewDistance;
+        public float viewFov;
+        public float viewOrthoSize;
+        public bool viewOrthographic;
         public string phase;
         public int meshTotal;
         public bool previewEnabled;
