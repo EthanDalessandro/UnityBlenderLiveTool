@@ -5,6 +5,11 @@ from array import array
 
 import bpy
 
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
 from .protocol import preview_size
 
 PREVIEW_IMAGE_NAME = "Unity Camera Preview"
@@ -110,6 +115,7 @@ class CameraPreview:
         self.size = (0, 0)
         self.status = ""
         self.active_handle = None
+        self._float_buf = None
 
     def ensure_editor_handler(self):
         if self.image_handle is None and not bpy.app.background:
@@ -128,6 +134,7 @@ class CameraPreview:
 
     def clear(self):
         self.pending = self.texture = self.scene_uid = None
+        self._float_buf = None
         self.size = (0, 0)
         self.status = ""
         self.active_handle = None
@@ -146,6 +153,7 @@ class CameraPreview:
     def invalidate_texture(self):
         self.texture = None
         self.pending = None
+        self._float_buf = None
 
     def receive(self, scene, message):
         self.subscribe(scene)
@@ -194,11 +202,17 @@ class CameraPreview:
             return
 
         # GPUTexture requires a FLOAT buffer even when the texture itself is RGBA8.
-        try:
-            import numpy as np
-            pixels = np.frombuffer(payload, dtype=np.uint8).astype(np.float32)
-            pixels *= 1 / 255
-        except ImportError:
+        if np is not None:
+            needed = width * height * 4
+            if self._float_buf is None or self._float_buf.size != needed:
+                self._float_buf = np.empty(needed, dtype=np.float32)
+            np.multiply(
+                np.frombuffer(payload, dtype=np.uint8),
+                np.float32(1.0 / 255.0),
+                out=self._float_buf,
+            )
+            pixels = self._float_buf
+        else:
             pixels = array("f", (value / 255 for value in payload))
         try:
             buffer = gpu.types.Buffer("FLOAT", len(pixels), pixels)

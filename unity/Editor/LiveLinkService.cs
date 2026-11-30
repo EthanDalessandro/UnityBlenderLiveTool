@@ -52,6 +52,8 @@ namespace BlenderUnityLive.Editor
         static double nextListen;
         static double nextTick;
         static double nextSave;
+        static double lastRemoteActivity;
+        static bool pendingImmediatePreview;
         static LiveLinkRoot savedPrefabToClean;
         static double prefabCleanupAt;
         static PrefabStage autoSavePausedStage;
@@ -162,6 +164,7 @@ namespace BlenderUnityLive.Editor
         static void ResetContextForTargetChange()
         {
             savedPrefabToClean = null;
+            pendingImmediatePreview = false;
             StopTransport();
             ResetHistory();
             Root = null;
@@ -341,6 +344,7 @@ namespace BlenderUnityLive.Editor
 
         static void StopTransport()
         {
+            pendingImmediatePreview = false;
             ResumePrefabAutoSave();
             LiveLinkPreview.Stop();
             EndImport();
@@ -395,7 +399,8 @@ namespace BlenderUnityLive.Editor
         {
             if (!focused) return;
             ResumePrefabAutoSave();
-            if (LiveLinkPreview.IsEnabled && IsInPrefabMode) SceneView.RepaintAll();
+            nextTick = 0;
+            if (LiveLinkPreview.IsEnabled) SceneView.RepaintAll();
         }
 
         static void PausePrefabAutoSave(double now)
@@ -763,6 +768,7 @@ namespace BlenderUnityLive.Editor
         {
             if (EditorApplication.isPlayingOrWillChangePlaymode || EditorApplication.isCompiling) return;
             double now = EditorApplication.timeSinceStartup;
+            pendingImmediatePreview = false;
             if (autoSavePausedStage != null && now >= resumeAutoSaveAt) ResumePrefabAutoSave();
             if (transport == null)
             {
@@ -844,8 +850,9 @@ namespace BlenderUnityLive.Editor
                         {
                             layout.phase = null;
                             layout.sequence = message.sequence;
-                            BeginImport(layout, null, now);
-                            return;
+                            BeginImport(layout, null, now, deferPreview: true);
+                            if (import != null) return;
+                            continue;
                         }
                         received = message.sequence;
                         HasSnapshot = hasHistory = true;
@@ -888,22 +895,38 @@ namespace BlenderUnityLive.Editor
                             throw new ArgumentException("Attente d'une scène Blender complète.");
                         if (!message.full)
                         {
-                            if (prefab && LiveLinkPreview.IsEnabled)
-                                markers = FindPrefabTransformMarkers(message);
+                            if (LiveLinkPreview.IsEnabled)
+                                markers = FindTransformMarkers(message, prefab);
                             transformOnly = markers != null;
                             markers ??= LiveLinkCodec.Discover(Root, registerMissing: !prefab);
                             if (!PrepareChanges(message, markers)) return;
                         }
                     }
-                    BeginImport(message, markers, now, transformOnly);
-                    return;
+                    BeginImport(message, markers, now, transformOnly, deferPreview: true);
+                    if (import != null) return;
                 }
                 if (IsConnected && !HasSnapshot && rejectedScene == null && now - connectedAt > (IsStreaming ? 120 : 30))
                     throw new InvalidOperationException("Aucun lot Blender reçu dans le délai imparti.");
                 if (HasSnapshot && IsConnected && pending == null && now >= nextTick)
                 {
-                    nextTick = now + interval;
-                    SendChanges();
+                    bool blenderActive = !EditorApplication.isFocused && LiveLinkPreview.IsEnabled && (now - lastRemoteActivity) < 0.5;
+                    if (blenderActive)
+                    {
+                        nextTick = now + 0.5;
+                    }
+                    else
+                    {
+                        double effectiveInterval = (!EditorApplication.isFocused && LiveLinkPreview.IsEnabled)
+                            ? Math.Max(interval, 0.5)
+                            : interval;
+                        nextTick = now + effectiveInterval;
+                        SendChanges();
+                    }
+                }
+                if (pendingImmediatePreview)
+                {
+                    pendingImmediatePreview = false;
+                    LiveLinkPreview.RequestImmediateFrame();
                 }
                 RefreshPreviewAndAssets(now);
                 CleanSavedPrefab(now);
@@ -932,7 +955,7 @@ namespace BlenderUnityLive.Editor
             }
         }
 
-        static void BeginImport(SyncMessage message, Dictionary<string, LiveLinkObject> markers, double now, bool transformOnly = false)
+        static void BeginImport(SyncMessage message, Dictionary<string, LiveLinkObject> markers, double now, bool transformOnly = false, bool deferPreview = false)
         {
             if (message.full && verifyingRestart != null)
             {
@@ -965,7 +988,7 @@ namespace BlenderUnityLive.Editor
                 baseline.Clear();
                 HasSnapshot = false;
             }
-            AdvanceImport(now);
+            AdvanceImport(now, deferPreview);
         }
 
         static void AcceptHello(SyncMessage message)
@@ -1119,6 +1142,7 @@ namespace BlenderUnityLive.Editor
 
         static void Suspend(string reason, bool send)
         {
+            pendingImmediatePreview = false;
             ResumePrefabAutoSave();
             LiveLinkPreview.Stop();
             DiscardStagedPrefab();
@@ -1139,7 +1163,7 @@ namespace BlenderUnityLive.Editor
 
         static readonly string[] ModelFields = { "name", "kind", "parentId", "position", "rotation", "scale", "visible", "camera", "light", "mesh", "materials" };
 
-        static Dictionary<string, LiveLinkObject> FindPrefabTransformMarkers(SyncMessage message)
+        static Dictionary<string, LiveLinkObject> FindTransformMarkers(SyncMessage message, bool prefab)
         {
             ObjectRecord[] objects = message.objects;
             if (objects == null || objects.Length == 0 || objects.Length > MaxPreviewTransformObjects ||
@@ -1172,7 +1196,7 @@ namespace BlenderUnityLive.Editor
                 Transform stopAt = includeSelf ? scopeRoot.parent : scopeRoot;
                 while (current != stopAt)
                 {
-                    if (current == null || LiveLinkCodec.IsProtectedBranch(current, prefab: true) ||
+                    if (current == null || LiveLinkCodec.IsProtectedBranch(current, prefab: prefab) ||
                         current.TryGetComponent<LiveLinkGenerated>(out _) || !current.TryGetComponent<LiveLinkObject>(out var linked) ||
                         string.IsNullOrEmpty(linked.id) || !baseline.TryGetValue(linked.id, out var linkedState) || linkedState.Marker != linked)
                         return null;
@@ -1296,9 +1320,11 @@ namespace BlenderUnityLive.Editor
             baseline[incoming.id] = current;
         }
 
-        static void AdvanceImport(double now)
+        static void AdvanceImport(double now, bool deferPreview = false)
         {
             if (!import.Step()) return;
+            lastRemoteActivity = now;
+            nextSave = now + 2;
             if (savedPrefabToClean != null) prefabCleanupAt = EditorApplication.timeSinceStartup + PrefabCleanupDelay;
             if (importingMessage.full && IsInPrefabMode) CommitSource();
             foreach (string id in importingMessage.deleted ?? Array.Empty<string>()) baseline.Remove(id);
@@ -1308,10 +1334,19 @@ namespace BlenderUnityLive.Editor
             hasHistory = true;
             SendAck();
             LastError = "";
-            // While Blender has focus, the mirror renders the prefab without repainting Unity's SceneViews.
-            if (!LiveLinkPreview.IsEnabled || EditorApplication.isFocused || !IsInPrefabMode)
+            // While Blender has focus, the mirror renders without repainting Unity's SceneViews.
+            if (!LiveLinkPreview.IsEnabled || EditorApplication.isFocused)
                 SceneView.RepaintAll();
-            if (HasSnapshot) RefreshPreviewAndAssets(now);
+            if (HasSnapshot)
+            {
+                if (deferPreview)
+                    pendingImmediatePreview = true;
+                else
+                {
+                    LiveLinkPreview.RequestImmediateFrame();
+                    RefreshPreviewAndAssets(now);
+                }
+            }
         }
 
         static void RefreshPreviewAndAssets(double now)

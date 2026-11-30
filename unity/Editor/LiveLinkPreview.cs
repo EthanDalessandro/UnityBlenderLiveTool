@@ -15,7 +15,7 @@ namespace BlenderUnityLive.Editor
     internal static class LiveLinkPreview
     {
         static readonly Quaternion ComponentRotation = Quaternion.Euler(90, 0, 0);
-        const long RawBytesPerSecond = 64L * 1024 * 1024;
+        const long RawBytesPerSecond = 256L * 1024 * 1024;
         const int SynchronousFps = 15;
         const int ReadbackFailureLimit = 2;
         const double ReadbackRetryDelay = 2;
@@ -68,7 +68,7 @@ namespace BlenderUnityLive.Editor
         {
             if (!request) { Stop(); return; }
             width = Mathf.Clamp(requestedWidth, 256, 1920);
-            targetFps = Mathf.Clamp(requestedFps > 0 ? requestedFps : 30, 5, 30);
+            targetFps = Mathf.Clamp(requestedFps > 0 ? requestedFps : 60, 5, 60);
             jpegQuality = Mathf.Clamp(requestedQuality > 0 ? requestedQuality : 82, 40, 95);
             rawSupported = supportsRaw;
             preferAsync = SystemInfo.supportsAsyncGPUReadback;
@@ -79,6 +79,11 @@ namespace BlenderUnityLive.Editor
             waitingForEncoding = null;
             nextFrame = 0;
             lastStatus = null;
+        }
+
+        internal static void RequestImmediateFrame()
+        {
+            if (enabled) nextFrame = 0;
         }
 
         internal static void Stop()
@@ -99,8 +104,8 @@ namespace BlenderUnityLive.Editor
             double now = EditorApplication.timeSinceStartup;
             if (now < nextFrame) return;
             PrefabStage stage = PrefabStageUtility.GetCurrentPrefabStage();
-            CaptureBuffer capture = captures[0].InUse && stage != null ? captures[1] : captures[0];
-            if (capture.InUse) return;
+            CaptureBuffer capture = !captures[0].InUse ? captures[0] : (!captures[1].InUse ? captures[1] : null);
+            if (capture == null) return;
             try
             {
                 if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null)
@@ -123,26 +128,12 @@ namespace BlenderUnityLive.Editor
                 }
                 int fps = preferAsync ? targetFps : Math.Min(targetFps, SynchronousFps);
                 double interval = 1.0 / fps;
-                nextFrame = Math.Max(nextFrame + interval, now + interval * .5);
+                nextFrame = now + interval;
                 int height = Mathf.Clamp(Mathf.RoundToInt(width / Mathf.Max(.1f, aspect)), 128, 1080);
-                // Prefab Mode already renders a dedicated stage. Keep the stream target single-sampled there.
-                PrepareTarget(capture, width, height, allowMsaa && stage == null);
-                try
-                {
-                    Render(camera, capture.Target);
-                }
-                catch when (capture.Target.antiAliasing > 1)
-                {
-                    allowMsaa = false;
-                    PrepareTarget(capture, width, height, false);
-                    Render(camera, capture.Target);
-                }
+                // Single-sampled target avoids MSAA 4x + Graphics.Blit overhead on every preview frame.
+                PrepareTarget(capture, width, height, false);
+                Render(camera, capture.Target);
                 RenderTexture source = capture.Target;
-                if (capture.Resolve != null)
-                {
-                    Graphics.Blit(capture.Target, capture.Resolve);
-                    source = capture.Resolve;
-                }
                 long id = ++captureId;
                 if (preferAsync)
                     RequestReadback(transport, session, capture, source, id);

@@ -46,7 +46,7 @@ _paused = False
 _keymaps = []
 _transform_fields = {"position", "rotation", "scale"}
 MAX_PREVIEW_TRANSFORMS = 128
-PREVIEW_SYNC_WINDOW = 2
+PREVIEW_SYNC_WINDOW = 6
 
 
 class SyncConflict(ValueError):
@@ -60,6 +60,8 @@ def _overlap(a, b):
         return True
     return bool(a & b or ("parentId" in a and b & _transform_fields)
                 or ("parentId" in b and a & _transform_fields))
+
+
 _dirty_objects = set()
 _dirty_data = set()
 _all_geometry_dirty = True
@@ -835,7 +837,11 @@ class Bridge:
             self.full = False
         if geometry_allowed:
             finished = time.monotonic()
-            self.next_geometry = finished + max(0.08, min(0.5, (finished - now) * 4.0))
+            elapsed = finished - now
+            if self.scene.bul_settings.unity_preview:
+                self.next_geometry = finished + max(0.03, min(0.25, elapsed * 2.0))
+            else:
+                self.next_geometry = finished + max(0.08, min(0.5, elapsed * 4.0))
 
     def sync_preview_transforms(self, scene, now):
         if (not self.transform_updates or now < self.next_transform or not self.ready or self.full
@@ -1463,7 +1469,7 @@ def _timer():
                     area.tag_redraw()
         bridge.ui_dirty = False
         bridge.next_redraw = now + .25
-    return .012 if active_scene and active_scene.bul_settings.unity_preview else .02
+    return .005 if active_scene and active_scene.bul_settings.unity_preview else .02
 
 
 def _stop():
@@ -1485,7 +1491,7 @@ def _preview_mode_updated(_self, context):
 
 class BUL_Settings(bpy.types.PropertyGroup):
     port: IntProperty(name="Port local", default=9876, min=1024, max=65535)
-    rate: IntProperty(name="Mises à jour / seconde", default=10, min=1, max=30)
+    rate: IntProperty(name="Mises à jour / seconde", default=15, min=1, max=60)
     status: StringProperty(name="État", default="Arrêté")
     sync_collection: PointerProperty(name="Collection synchronisée", type=bpy.types.Collection,
         poll=_poll_sync_collection,
@@ -1506,7 +1512,7 @@ class BUL_Settings(bpy.types.PropertyGroup):
         update=_preview_mode_updated,
     )
     preview_width: IntProperty(name="Largeur de l’aperçu", min=256, max=1920, default=640)
-    preview_fps: IntProperty(name="FPS max", min=5, max=30, default=30)
+    preview_fps: IntProperty(name="FPS max", min=5, max=60, default=60)
     preview_quality: IntProperty(name="Qualité JPEG", min=40, max=95, default=82,
         description="Qualité utilisée lorsque le flux est transmis en JPEG")
     preview_overlay_x: IntProperty(name="Position X", default=16, min=0, max=16384)
