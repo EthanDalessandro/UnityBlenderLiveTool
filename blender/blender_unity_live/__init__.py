@@ -20,6 +20,7 @@ import uuid
 from array import array
 
 import bpy
+import numpy as np
 from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, EnumProperty, IntProperty, PointerProperty, StringProperty
 from mathutils import Matrix, Quaternion
@@ -166,12 +167,26 @@ def _mesh_signature(mesh):
     for field in ("vertices", "normals", "uv"):
         values = mesh[field]
         digest.update(len(values).to_bytes(8, "little"))
-        digest.update(array("f", values).tobytes())
+        raw = memoryview(values).cast("B") if isinstance(values, np.ndarray) and values.flags.c_contiguous else array("f", values).tobytes()
+        digest.update(raw)
     for submesh in mesh["submeshes"]:
         values = submesh["triangles"]
         digest.update(len(values).to_bytes(8, "little"))
-        digest.update(array("I", values).tobytes())
+        raw = memoryview(values).cast("B") if isinstance(values, np.ndarray) and values.flags.c_contiguous else array("I", values).tobytes()
+        digest.update(raw)
     return digest.digest()
+
+
+def _mesh_to_json(mesh):
+    return {
+        "vertices": mesh["vertices"].tolist() if isinstance(mesh["vertices"], np.ndarray) else mesh["vertices"],
+        "normals": mesh["normals"].tolist() if isinstance(mesh["normals"], np.ndarray) else mesh["normals"],
+        "uv": mesh["uv"].tolist() if isinstance(mesh["uv"], np.ndarray) else mesh["uv"],
+        "submeshes": [
+            {"triangles": s["triangles"].tolist() if isinstance(s["triangles"], np.ndarray) else s["triangles"]}
+            for s in mesh["submeshes"]
+        ],
+    }
 
 
 def _shared_mesh_key(obj, unit):
@@ -226,55 +241,74 @@ def _material_record(material):
 def _mesh_record(obj, depsgraph, unit):
     evaluated = obj.evaluated_get(depsgraph)
     mesh = evaluated.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)
+    empty_f = np.empty(0, dtype="<f4")
     if mesh is None:
-        return {"vertices": [], "normals": [], "uv": [], "submeshes": []}
+        return {"vertices": empty_f, "normals": empty_f, "uv": empty_f, "submeshes": []}
     try:
         mesh.calc_loop_triangles()
-        vertices, normals, uv = [], [], []
-        layer = mesh.uv_layers.active
-        count = len(mesh.loops)
-        # foreach_get avoids repeated RNA calls for every coordinate/corner.
-        positions = array("f", [0.0]) * (len(mesh.vertices) * 3)
-        vertex_indices = array("I", [0]) * count
-        corner_normals = array("f", [0.0]) * (count * 3)
-        texcoords = array("f", [0.0]) * (count * 2)
-        mesh.vertices.foreach_get("co", positions)
+        loop_count = len(mesh.loops)
+        tri_count = len(mesh.loop_triangles)
+        slot_count = max(1, len(mesh.materials))
+        if loop_count == 0 or tri_count == 0:
+            empty_u = np.empty(0, dtype="<u4")
+            return {"vertices": empty_f, "normals": empty_f, "uv": empty_f,
+                    "submeshes": [{"triangles": empty_u} for _ in range(slot_count)]}
+
+        # Bulk foreach_get + C-level unique avoids per-corner Python dictionary overhead.
+        positions = np.empty((len(mesh.vertices), 3), dtype="<f4")
+        vertex_indices = np.empty(loop_count, dtype="<u4")
+        corner_normals = np.empty((loop_count, 3), dtype="<f4")
+        mesh.vertices.foreach_get("co", positions.ravel())
         mesh.loops.foreach_get("vertex_index", vertex_indices)
-        mesh.corner_normals.foreach_get("vector", corner_normals)
+        mesh.corner_normals.foreach_get("vector", corner_normals.ravel())
+
+        layer = mesh.uv_layers.active
         if layer:
-            layer.data.foreach_get("uv", texcoords)
-        remap, unique = [], {}
-        for corner, vertex in enumerate(vertex_indices):
-            normal_index, uv_index = corner * 3, corner * 2
-            normal = (round(corner_normals[normal_index], 6),
-                      round(corner_normals[normal_index + 2], 6),
-                      round(corner_normals[normal_index + 1], 6))
-            texcoord = (round(texcoords[uv_index], 6), round(texcoords[uv_index + 1], 6))
-            # Keep genuinely separate Blender vertices separate, while sharing
-            # corners with identical normals/UVs. Sharp edges and seams survive.
-            key = (vertex, *normal, *texcoord)
-            index = unique.get(key)
-            if index is None:
-                index = len(vertices) // 3
-                unique[key] = index
-                start = vertex * 3
-                vertices.extend((round(positions[start] * unit, 6),
-                                 round(positions[start + 2] * unit, 6),
-                                 round(positions[start + 1] * unit, 6)))
-                normals.extend(normal)
-                uv.extend(texcoord)
-            remap.append(index)
-        submeshes = [{"triangles": []} for _ in range(max(1, len(mesh.materials)))]
-        triangles = array("I", [0]) * (len(mesh.loop_triangles) * 3)
-        material_indices = array("I", [0]) * len(mesh.loop_triangles)
-        mesh.loop_triangles.foreach_get("loops", triangles)
-        mesh.loop_triangles.foreach_get("material_index", material_indices)
-        for triangle, material in enumerate(material_indices):
-            start = triangle * 3
-            slot = min(material, len(submeshes) - 1)
-            submeshes[slot]["triangles"].extend((remap[triangles[start]],
-                                              remap[triangles[start + 2]],
-                                              remap[triangles[start + 1]]))
+            texcoords = np.empty((loop_count, 2), dtype="<f4")
+            layer.data.foreach_get("uv", texcoords.ravel())
+        else:
+            texcoords = np.zeros((loop_count, 2), dtype="<f4")
+
+        n_clean = np.round(np.nan_to_num(corner_normals[:, (0, 2, 1)], nan=0.0, posinf=0.0, neginf=0.0), 5)
+        n_clean += 0.0
+        uv_clean = np.round(np.nan_to_num(texcoords, nan=0.0, posinf=0.0, neginf=0.0), 5)
+        uv_clean += 0.0
+
+        packed = np.empty((loop_count, 6), dtype=np.int32)
+        packed[:, 0] = vertex_indices.view(np.int32)
+        packed[:, 1:4] = n_clean.view(np.int32)
+        packed[:, 4:6] = uv_clean.view(np.int32)
+        _, first_idx, inverse = np.unique(
+            packed.view(np.dtype((np.void, 24))).ravel(),
+            return_index=True,
+            return_inverse=True,
+        )
+
+        unique_pos = positions[vertex_indices[first_idx]] * unit
+        vertices = np.ascontiguousarray(np.round(unique_pos[:, (0, 2, 1)], 6), dtype="<f4").ravel()
+        normals = np.ascontiguousarray(n_clean[first_idx], dtype="<f4").ravel()
+        uv = np.ascontiguousarray(uv_clean[first_idx], dtype="<f4").ravel()
+
+        tri_loops = np.empty((tri_count, 3), dtype="<u4")
+        mesh.loop_triangles.foreach_get("loops", tri_loops.ravel())
+        remap = inverse.astype("<u4", copy=False)
+        remapped_tris = np.ascontiguousarray(remap[tri_loops[:, (0, 2, 1)]], dtype="<u4")
+
+        if slot_count == 1:
+            submeshes = [{"triangles": remapped_tris.ravel()}]
+        else:
+            mat_indices = np.empty(tri_count, dtype="<u4")
+            mesh.loop_triangles.foreach_get("material_index", mat_indices)
+            clamped = np.minimum(mat_indices, slot_count - 1)
+            order = np.argsort(clamped, kind="stable")
+            sorted_tris = np.ascontiguousarray(remapped_tris[order], dtype="<u4").ravel()
+            counts = np.bincount(clamped, minlength=slot_count)
+            ends = np.cumsum(counts) * 3
+            starts = np.empty(slot_count, dtype=np.int64)
+            starts[0] = 0
+            starts[1:] = ends[:-1]
+            submeshes = [{"triangles": sorted_tris[s:e]} for s, e in zip(starts, ends)]
+
         return {"vertices": vertices, "normals": normals, "uv": uv, "submeshes": submeshes}
     finally:
         evaluated.to_mesh_clear()
@@ -339,6 +373,7 @@ class Bridge:
         self.peer_session = None
         self.peer_name = ""
         self.progressive = False
+        self.binary_mesh = False
         self.awaiting_unity_init = False
         self.awaiting_unity_add = False
         self.excluded_ids = set()
@@ -417,6 +452,7 @@ class Bridge:
         self.awaiting_unity_init = False
         self.awaiting_unity_add = False
         self.preview_request = None
+        self.binary_mesh = False
         self.preview_camera_supported = False
         self.last_preview_camera = None
         self.next_preview_camera = 0
@@ -477,6 +513,7 @@ class Bridge:
         unity_init = (not resume) and initial_source in {"unity", "unity_add"}
         unity_add = unity_init and initial_source == "unity_add"
         self.progressive = message.get("progressive") == 1
+        self.binary_mesh = message.get("binaryMesh") == 1
         self.preview_camera_supported = message.get("previewCamera") == 1
         if resume:
             if message["session"] != self.peer_session:
@@ -735,7 +772,10 @@ class Bridge:
             if force or changed_fields or send_mesh:
                 record = metadata.copy()
                 if send_mesh:
-                    record["mesh"] = mesh
+                    if self.binary_mesh:
+                        record["meshData"] = encode_mesh(mesh)
+                    else:
+                        record["mesh"] = _mesh_to_json(mesh)
                     changed_fields.add("mesh")
                 if "materials" in record and ("materials" in suppressed or (
                         not force and self.materials.get(ident) == material_signature)):
@@ -781,8 +821,6 @@ class Bridge:
         geometry_allowed = self.full or now >= self.next_geometry
         changed, deleted = self.collect(force=self.full, geometry_allowed=geometry_allowed)
         self.transform_updates.clear()
-        if geometry_allowed:
-            self.next_geometry = time.monotonic() + .25
         if changed or deleted or self.full:
             message = self.envelope("sync")
             message.update(full=self.full, objects=changed, deleted=deleted)
@@ -795,6 +833,9 @@ class Bridge:
                 raise
             self.ui_dirty = True
             self.full = False
+        if geometry_allowed:
+            finished = time.monotonic()
+            self.next_geometry = finished + max(0.08, min(0.5, (finished - now) * 4.0))
 
     def sync_preview_transforms(self, scene, now):
         if (not self.transform_updates or now < self.next_transform or not self.ready or self.full

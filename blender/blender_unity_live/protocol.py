@@ -14,6 +14,17 @@ MAX_PREVIEW_WIDTH = 1920
 MAX_PREVIEW_HEIGHT = 1080
 
 
+def _little_endian_bytes(values, typecode):
+    dtype = getattr(values, "dtype", None)
+    expected = "<f4" if typecode == "f" else "<u4"
+    if dtype is not None and dtype.str == expected and values.flags.c_contiguous:
+        return memoryview(values).cast("B")
+    buf = array(typecode, values)
+    if sys.byteorder != "little":
+        buf.byteswap()
+    return buf
+
+
 def encode_mesh(mesh):
     """Little-endian packed float/index arrays, compressed without a zlib header."""
     fields = ("vertices", "normals", "uv")
@@ -21,16 +32,12 @@ def encode_mesh(mesh):
     pieces = [compressor.compress(struct.pack("<4I", *(len(mesh[key]) for key in fields),
                                               len(mesh["submeshes"])))]
     for key in fields:
-        values = array("f", mesh[key])
-        if sys.byteorder != "little":
-            values.byteswap()
-        pieces.append(compressor.compress(values))
+        pieces.append(compressor.compress(_little_endian_bytes(mesh[key], "f")))
     for submesh in mesh["submeshes"]:
-        values = array("I", submesh["triangles"])
-        if sys.byteorder != "little":
-            values.byteswap()
-        pieces.append(compressor.compress(struct.pack("<I", len(values))))
-        pieces.append(compressor.compress(values))
+        triangles = _little_endian_bytes(submesh["triangles"], "I")
+        count = len(submesh["triangles"])
+        pieces.append(compressor.compress(struct.pack("<I", count)))
+        pieces.append(compressor.compress(triangles))
     pieces.append(compressor.flush())
     return base64.b64encode(b"".join(pieces)).decode("ascii")
 

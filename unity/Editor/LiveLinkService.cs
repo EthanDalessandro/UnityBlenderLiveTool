@@ -970,7 +970,7 @@ namespace BlenderUnityLive.Editor
 
         static void AcceptHello(SyncMessage message)
         {
-            var reply = new SyncMessage { type = "hello", session = session, live = 1, progressive = 1, previewCamera = 1, sceneName = TargetName() };
+            var reply = new SyncMessage { type = "hello", session = session, live = 1, progressive = 1, previewCamera = 1, binaryMesh = 1, sceneName = TargetName() };
             string previousSource = currentSourceScene;
             currentSourceScene = message.sceneId;
             if (message.live != 1 || !Guid.TryParse(message.sceneId, out _))

@@ -14,6 +14,7 @@ namespace BlenderUnityLive.Editor
         public int unityInit;
         public string initialSource;
         public int previewCamera;
+        public int binaryMesh;
         public float[] viewPosition;
         public float[] viewRotation;
         public float viewDistance;

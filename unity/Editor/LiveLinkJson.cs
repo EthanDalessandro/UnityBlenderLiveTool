@@ -40,7 +40,7 @@ namespace BlenderUnityLive.Editor
                     if (!Present(properties, scanner, "materials")) record.materials = null;
                     if (!Present(properties, scanner, "light")) record.light = null;
                     if (!Present(properties, scanner, "camera")) record.camera = null;
-                    if (geometry && Present(properties, scanner, "meshData"))
+                    if (Present(properties, scanner, "meshData"))
                     {
                         if (record.mesh != null) throw new ArgumentException("Deux charges de maillage présentes.");
                         record.mesh = ProgressiveMesh.Decode(record.meshData, ref geometryBudget);
@@ -65,6 +65,7 @@ namespace BlenderUnityLive.Editor
             if (message.progressive != 0) b.Append(",\"progressive\":").Append(message.progressive);
             if (message.unityInit != 0) b.Append(",\"unityInit\":").Append(message.unityInit);
             if (message.previewCamera != 0) b.Append(",\"previewCamera\":").Append(message.previewCamera);
+            if (message.binaryMesh != 0) b.Append(",\"binaryMesh\":").Append(message.binaryMesh);
             if (message.initialSource != null) { b.Append(",\"initialSource\":"); String(b, message.initialSource); }
             if (message.phase != null) { b.Append(",\"phase\":"); String(b, message.phase); }
             if (message.meshTotal != 0) b.Append(",\"meshTotal\":").Append(message.meshTotal);
