@@ -21,7 +21,7 @@ namespace BlenderUnityLive.Editor
         const double ReadbackRetryDelay = 2;
         static bool enabled, preferAsync;
         static bool rawSupported;
-        static bool allowMsaa = true;
+        static bool fallbackStatusSent;
         static int generation;
         static int width = 640;
         static int targetFps = 30;
@@ -33,6 +33,8 @@ namespace BlenderUnityLive.Editor
         static Camera fallbackCamera;
         static Camera sceneViewMirror;
         static readonly CaptureBuffer[] captures = { new CaptureBuffer(), new CaptureBuffer() };
+        static readonly byte[][] pixelPool = new byte[4][];
+        static int pixelPoolIndex;
         static Texture2D cpuTexture;
         static Task<string> encoding;
         static PixelFrame? waitingForEncoding;
@@ -43,6 +45,7 @@ namespace BlenderUnityLive.Editor
         sealed class CaptureBuffer
         {
             internal bool InUse, RequestedMsaa;
+            internal long ReadbackId;
             internal RenderTexture Target, Resolve;
         }
 
@@ -74,6 +77,7 @@ namespace BlenderUnityLive.Editor
             preferAsync = SystemInfo.supportsAsyncGPUReadback;
             retryAsyncAt = double.PositiveInfinity;
             readbackFailures = 0;
+            fallbackStatusSent = false;
             enabled = true;
             generation++;
             waitingForEncoding = null;
@@ -90,8 +94,10 @@ namespace BlenderUnityLive.Editor
         {
             enabled = false;
             generation++;
+            encoding = null;
             waitingForEncoding = null;
             lastStatus = null;
+            fallbackStatusSent = false;
             fallbackCamera = null;
             Release();
         }
@@ -129,7 +135,7 @@ namespace BlenderUnityLive.Editor
                 int fps = preferAsync ? targetFps : Math.Min(targetFps, SynchronousFps);
                 double interval = 1.0 / fps;
                 nextFrame = now + interval;
-                int height = Mathf.Clamp(Mathf.RoundToInt(width / Mathf.Max(.1f, aspect)), 128, 1080);
+                int height = Mathf.Clamp(Mathf.RoundToInt(width / Mathf.Max(.1f, aspect) / 4f) * 4, 128, 1080);
                 // Single-sampled target avoids MSAA 4x + Graphics.Blit overhead on every preview frame.
                 PrepareTarget(capture, width, height, false);
                 Render(camera, capture.Target);
@@ -151,12 +157,13 @@ namespace BlenderUnityLive.Editor
             int ticket = generation;
             int w = source.width, h = source.height;
             capture.InUse = true;
+            capture.ReadbackId = id;
             try
             {
                 // Each request retains its own render target until Unity delivers the callback.
                 AsyncGPUReadback.Request(source, 0, TextureFormat.RGBA32, request =>
                 {
-                    capture.InUse = false;
+                    if (capture.ReadbackId == id) capture.InUse = false;
                     if (ticket != generation || !enabled)
                     {
                         if (!enabled) ReleaseTargets(capture);
@@ -171,14 +178,20 @@ namespace BlenderUnityLive.Editor
                     {
                         lastReadback = id;
                         readbackFailures = 0;
+                        fallbackStatusSent = false;
                     }
                     if (id > lastPixels)
-                        SendPixels(transport, session, new PixelFrame(id, w, h, request.GetData<byte>().ToArray()));
+                    {
+                        var data = request.GetData<byte>();
+                        byte[] rgba = RentPixelBuffer(data.Length);
+                        data.CopyTo(rgba);
+                        SendPixels(transport, session, new PixelFrame(id, w, h, rgba));
+                    }
                 });
             }
             catch (Exception)
             {
-                capture.InUse = false;
+                if (capture.ReadbackId == id) capture.InUse = false;
                 ReadbackFailed(transport, session, id);
             }
         }
@@ -190,7 +203,11 @@ namespace BlenderUnityLive.Editor
             if (++readbackFailures < ReadbackFailureLimit || !preferAsync) return;
             preferAsync = false;
             retryAsyncAt = EditorApplication.timeSinceStartup + ReadbackRetryDelay;
-            Status(transport, session, "Lecture GPU asynchrone indisponible. Aperçu ralenti temporairement.");
+            if (!fallbackStatusSent)
+            {
+                fallbackStatusSent = true;
+                Status(transport, session, "Lecture GPU asynchrone indisponible. Aperçu ralenti temporairement.");
+            }
         }
 
         static Camera FindCamera(PrefabStage stage, out float aspect)
@@ -348,6 +365,8 @@ namespace BlenderUnityLive.Editor
 
         static void Render(Camera camera, RenderTexture destination)
         {
+            if (camera == null || !camera.gameObject.activeInHierarchy)
+                throw new InvalidOperationException("Choisir une caméra active pour l'aperçu.");
             if (GraphicsSettings.currentRenderPipeline != null)
             {
                 var request = new RenderPipeline.StandardRequest { destination = destination };
@@ -380,8 +399,10 @@ namespace BlenderUnityLive.Editor
             {
                 RenderTexture.active = source;
                 cpuTexture.ReadPixels(new Rect(0, 0, source.width, source.height), 0, 0, false);
-                SendPixels(transport, session, new PixelFrame(id, source.width, source.height,
-                    cpuTexture.GetRawTextureData<byte>().ToArray()));
+                var data = cpuTexture.GetRawTextureData<byte>();
+                byte[] rgba = RentPixelBuffer(data.Length);
+                data.CopyTo(rgba);
+                SendPixels(transport, session, new PixelFrame(id, source.width, source.height, rgba));
             }
             finally { RenderTexture.active = previous; }
         }
@@ -475,10 +496,23 @@ namespace BlenderUnityLive.Editor
             if (capture.Target != null) { capture.Target.Release(); Object.DestroyImmediate(capture.Target); capture.Target = null; }
         }
 
+        static byte[] RentPixelBuffer(int byteCount)
+        {
+            ref byte[] slot = ref pixelPool[pixelPoolIndex];
+            pixelPoolIndex = (pixelPoolIndex + 1) % pixelPool.Length;
+            if (slot == null || slot.Length != byteCount) slot = new byte[byteCount];
+            return slot;
+        }
+
         static void Release()
         {
             foreach (CaptureBuffer capture in captures)
-                if (!capture.InUse) ReleaseTargets(capture);
+            {
+                capture.InUse = false;
+                capture.ReadbackId = 0;
+                ReleaseTargets(capture);
+            }
+            Array.Clear(pixelPool, 0, pixelPool.Length);
             if (cpuTexture != null) { Object.DestroyImmediate(cpuTexture); cpuTexture = null; }
             if (sceneViewMirror != null) { Object.DestroyImmediate(sceneViewMirror.gameObject); sceneViewMirror = null; }
         }

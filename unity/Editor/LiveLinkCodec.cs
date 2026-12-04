@@ -161,15 +161,16 @@ namespace BlenderUnityLive.Editor
             if (unfixable.Count > 0)
             {
                 string[] sample = unfixable.Distinct().Take(5).ToArray();
-                throw new InvalidOperationException(
-                    "Impossible d'activer Read/Write automatiquement sur : " + string.Join(", ", sample) +
+                Debug.LogWarning(
+                    "Blender Unity Live : impossible d'activer Read/Write automatiquement sur : " + string.Join(", ", sample) +
                     (unfixable.Distinct().Count() > 5 ? "…" : "") +
-                    ". Vérifier les paramètres d'import dans Assets.");
+                    ". Ces maillages seront exportés comme vides.");
             }
             return enabledCount;
         }
 
-        internal static Dictionary<string, LiveLinkObject> Discover(LiveLinkRoot root, bool registerMissing = true, bool recordUndo = false)
+        internal static Dictionary<string, LiveLinkObject> Discover(LiveLinkRoot root, bool registerMissing = true, bool recordUndo = false,
+            Func<string, LiveLinkObject> preferredMarker = null)
         {
             if (root == null) throw new ArgumentNullException(nameof(root));
             if (registerMissing && !Guid.TryParse(root.linkId, out _)) root.linkId = Guid.NewGuid().ToString("N");
@@ -177,18 +178,18 @@ namespace BlenderUnityLive.Editor
             bool prefab = PrefabStageUtility.GetPrefabStage(root.gameObject) != null;
             Transform scopeRoot = ActiveRoot(root);
             if (IncludeScopeSelf(root))
-                DiscoverRecursive(scopeRoot, root, result, prefab, registerMissing, recordUndo);
+                DiscoverRecursive(scopeRoot, root, scopeRoot, result, prefab, registerMissing, recordUndo, preferredMarker);
             else
                 foreach (Transform child in scopeRoot)
-                    DiscoverRecursive(child, root, result, prefab, registerMissing, recordUndo);
+                    DiscoverRecursive(child, root, scopeRoot, result, prefab, registerMissing, recordUndo, preferredMarker);
             return result;
         }
 
-        internal static bool IsProtectedBranch(Transform transform, bool prefab) =>
-            transform.TryGetComponent<LiveLinkRoot>(out _) || (prefab && PrefabUtility.IsPartOfPrefabInstance(transform.gameObject));
+        internal static bool IsProtectedBranch(Transform transform, bool prefab = false) =>
+            transform.TryGetComponent<LiveLinkRoot>(out _) || PrefabUtility.IsPartOfPrefabInstance(transform.gameObject);
 
-        static void DiscoverRecursive(Transform transform, LiveLinkRoot root, Dictionary<string, LiveLinkObject> result,
-            bool prefab, bool registerMissing, bool recordUndo)
+        static void DiscoverRecursive(Transform transform, LiveLinkRoot root, Transform scopeRoot, Dictionary<string, LiveLinkObject> result,
+            bool prefab, bool registerMissing, bool recordUndo, Func<string, LiveLinkObject> preferredMarker)
         {
             if (transform.TryGetComponent<LiveLinkGenerated>(out _) || IsProtectedBranch(transform, prefab)) return;
             if (!transform.TryGetComponent<LiveLinkObject>(out var marker))
@@ -196,7 +197,10 @@ namespace BlenderUnityLive.Editor
                 if (!registerMissing) return;
                 marker = recordUndo ? Undo.AddComponent<LiveLinkObject>(transform.gameObject) : transform.gameObject.AddComponent<LiveLinkObject>();
             }
-            if (!Guid.TryParse(marker.id, out _) || result.ContainsKey(marker.id))
+            bool duplicateOfExisting = !string.IsNullOrEmpty(marker.id) && preferredMarker != null &&
+                preferredMarker(marker.id) is LiveLinkObject owner && owner != null && owner != marker &&
+                owner.transform.IsChildOf(scopeRoot);
+            if (!Guid.TryParse(marker.id, out _) || result.ContainsKey(marker.id) || duplicateOfExisting)
             {
                 if (!registerMissing) return;
                 if (recordUndo) Undo.RecordObject(marker, ImportUndo);
@@ -206,7 +210,7 @@ namespace BlenderUnityLive.Editor
             }
             result.Add(marker.id, marker);
             if (!prefab) CanonicalizeComponent(transform.gameObject);
-            foreach (Transform child in transform) DiscoverRecursive(child, root, result, prefab, registerMissing, recordUndo);
+            foreach (Transform child in transform) DiscoverRecursive(child, root, scopeRoot, result, prefab, registerMissing, recordUndo, preferredMarker);
         }
 
         static void CanonicalizeComponent(GameObject go)
@@ -219,29 +223,44 @@ namespace BlenderUnityLive.Editor
             var children = new List<Transform>();
             foreach (Transform child in go.transform) children.Add(child);
             var matrices = children.Select(t => (t.position, t.rotation)).ToArray();
+            Undo.RecordObject(go.transform, ImportUndo);
             go.transform.localRotation *= Quaternion.Inverse(ComponentRotation);
-            for (int i = 0; i < children.Count; i++) children[i].SetPositionAndRotation(matrices[i].position, matrices[i].rotation);
-            GameObject generated = ComponentObject(go, true);
+            for (int i = 0; i < children.Count; i++)
+            {
+                Undo.RecordObject(children[i], ImportUndo);
+                children[i].SetPositionAndRotation(matrices[i].position, matrices[i].rotation);
+            }
+            GameObject generated = ComponentObject(go, true, undo: true);
             if (camera != null)
             {
-                Camera copy = generated.AddComponent<Camera>();
+                Camera copy = Undo.AddComponent<Camera>(generated);
                 EditorUtility.CopySerialized(camera, copy);
-                Object.DestroyImmediate(camera);
+                Undo.DestroyObjectImmediate(camera);
             }
             if (light != null)
             {
-                Light copy = generated.AddComponent<Light>();
+                Light copy = Undo.AddComponent<Light>(generated);
                 EditorUtility.CopySerialized(light, copy);
-                Object.DestroyImmediate(light);
+                Undo.DestroyObjectImmediate(light);
             }
+            EditorSceneManager.MarkSceneDirty(go.scene);
         }
 
         static GameObject ComponentObject(GameObject parent, bool create, bool undo = false)
         {
             foreach (Transform child in parent.transform)
-                if (child.TryGetComponent<LiveLinkGenerated>(out _)) return child.gameObject;
+                if (child.TryGetComponent<LiveLinkGenerated>(out _))
+                {
+                    if ((child.gameObject.hideFlags & HideFlags.HideInHierarchy) == 0)
+                    {
+                        child.gameObject.hideFlags |= HideFlags.HideInHierarchy;
+                        EditorUtility.SetDirty(child.gameObject);
+                    }
+                    return child.gameObject;
+                }
             if (!create) return null;
             var childObject = new GameObject("__BUL_Component");
+            childObject.hideFlags = HideFlags.HideInHierarchy;
             childObject.AddComponent<LiveLinkGenerated>();
             childObject.transform.SetParent(parent.transform, false);
             childObject.transform.localRotation = ComponentRotation;
@@ -251,9 +270,10 @@ namespace BlenderUnityLive.Editor
 
         public static Dictionary<string, RecordState> Capture(LiveLinkRoot root) => Capture(root, true, false);
 
-        internal static Dictionary<string, RecordState> Capture(LiveLinkRoot root, bool registerMissing = true, bool recordUndo = false)
+        internal static Dictionary<string, RecordState> Capture(LiveLinkRoot root, bool registerMissing = true, bool recordUndo = false,
+            Func<string, LiveLinkObject> preferredMarker = null)
         {
-            var markers = Discover(root, registerMissing, recordUndo);
+            var markers = Discover(root, registerMissing, recordUndo, preferredMarker);
             var result = new Dictionary<string, RecordState>(markers.Count);
             var materialCache = new Dictionary<Material, MaterialRecord>();
             foreach (var pair in markers)
@@ -304,14 +324,15 @@ namespace BlenderUnityLive.Editor
             };
             if (camera != null) record.camera = new CameraRecord
             {
-                orthographic = camera.orthographic, fov = camera.fieldOfView,
-                orthoSize = camera.orthographicSize, near = camera.nearClipPlane, far = camera.farClipPlane
+                orthographic = camera.orthographic, fov = SanitizeFloat(camera.fieldOfView, 50f),
+                orthoSize = SanitizeFloat(camera.orthographicSize, 5f), near = SanitizeFloat(camera.nearClipPlane, 0.1f), far = SanitizeFloat(camera.farClipPlane, 1000f)
             };
             if (light != null) record.light = new LightRecord
             {
                 type = light.type == LightType.Directional ? "SUN" : light.type == LightType.Spot ? "SPOT" : "POINT",
-                color = new[] { light.color.r, light.color.g, light.color.b }, energy = light.intensity * (light.type == LightType.Directional ? 1 : 100),
-                range = light.range, spotAngle = light.spotAngle
+                color = new[] { SanitizeFloat(light.color.r), SanitizeFloat(light.color.g), SanitizeFloat(light.color.b) },
+                energy = SanitizeFloat(light.intensity * (light.type == LightType.Directional ? 1 : 100)),
+                range = SanitizeFloat(light.range, 10f), spotAngle = SanitizeFloat(light.spotAngle, 45f)
             };
             string geometry = "";
             if (filter != null)
@@ -326,20 +347,28 @@ namespace BlenderUnityLive.Editor
             return new RecordState { Record = record, Geometry = geometry, Marker = marker };
         }
 
-        static float[] Vector(Vector3 v) => new[] { v.x, v.y, v.z };
+        static float SanitizeFloat(float value, float fallback = 0f) =>
+            float.IsNaN(value) || float.IsInfinity(value) ? fallback : value;
+        static Vector3 SanitizeV3(Vector3 v) => new Vector3(SanitizeFloat(v.x), SanitizeFloat(v.y), SanitizeFloat(v.z));
+        static float[] Vector(Vector3 v) => new[] { SanitizeFloat(v.x), SanitizeFloat(v.y), SanitizeFloat(v.z) };
 
         static bool HasDirectOrientation(GameObject go) => !go.TryGetComponent<MeshFilter>(out _) &&
             (go.TryGetComponent<Camera>(out _) || go.TryGetComponent<Light>(out _));
 
+        static bool HasNearZeroScale(Vector3 scale) =>
+            Mathf.Abs(scale.x) <= 1e-6f || Mathf.Abs(scale.y) <= 1e-6f || Mathf.Abs(scale.z) <= 1e-6f;
+
         static Vector3 RotateParentOffset(Vector3 scale, Quaternion rotation, Vector3 offset)
         {
-            if (scale.x == 0 || scale.y == 0 || scale.z == 0) return rotation * offset;
-            return Vector3.Scale(rotation * Vector3.Scale(scale, offset), new Vector3(1 / scale.x, 1 / scale.y, 1 / scale.z));
+            if (HasNearZeroScale(scale)) return SanitizeV3(rotation * offset);
+            return SanitizeV3(Vector3.Scale(rotation * Vector3.Scale(scale, offset), new Vector3(1 / scale.x, 1 / scale.y, 1 / scale.z)));
         }
 
-        static void RecordChange(Object obj, bool undo)
+        static void RecordChange(Object obj, bool undo, HashSet<Object> recorded = null)
         {
-            if (undo) Undo.RegisterCompleteObjectUndo(obj, ImportUndo);
+            if (!undo || obj == null) return;
+            if (recorded != null && !recorded.Add(obj)) return;
+            Undo.RegisterCompleteObjectUndo(obj, ImportUndo);
         }
 
         static void ValidateOwnership(LiveLinkRoot root, Dictionary<string, LiveLinkObject> markers,
@@ -381,8 +410,13 @@ namespace BlenderUnityLive.Editor
                 }
             }
         }
-        static float[] QuaternionArray(Quaternion q) => new[] { q.x, q.y, q.z, q.w };
-        static float[] ColorArray(Color c) => new[] { c.r, c.g, c.b, c.a };
+        static float[] QuaternionArray(Quaternion q)
+        {
+            float x = SanitizeFloat(q.x), y = SanitizeFloat(q.y), z = SanitizeFloat(q.z), w = SanitizeFloat(q.w, 1f);
+            if (x * x + y * y + z * z + w * w < 1e-10f) return new[] { 0f, 0f, 0f, 1f };
+            return new[] { x, y, z, w };
+        }
+        static float[] ColorArray(Color c) => new[] { SanitizeFloat(c.r), SanitizeFloat(c.g), SanitizeFloat(c.b), SanitizeFloat(c.a, 1f) };
 
         static MaterialRecord[] ExportMaterials(Material[] materials, Dictionary<Material, MaterialRecord> cache)
         {
@@ -400,8 +434,8 @@ namespace BlenderUnityLive.Editor
                 result[i] = new MaterialRecord
                 {
                     name = m != null ? m.GetTag("BlenderUnityLive.SourceName", false, m.name) : "Material", color = ColorArray(color),
-                    metallic = m != null && m.HasProperty("_Metallic") ? m.GetFloat("_Metallic") : 0,
-                    roughness = m != null && m.HasProperty("_Smoothness") ? 1 - m.GetFloat("_Smoothness") : m != null && m.HasProperty("_Glossiness") ? 1 - m.GetFloat("_Glossiness") : .5f
+                    metallic = SanitizeFloat(m != null && m.HasProperty("_Metallic") ? m.GetFloat("_Metallic") : 0),
+                    roughness = SanitizeFloat(m != null && m.HasProperty("_Smoothness") ? 1 - m.GetFloat("_Smoothness") : m != null && m.HasProperty("_Glossiness") ? 1 - m.GetFloat("_Glossiness") : .5f, .5f)
                 };
                 if (m != null && cache != null) cache.Add(m, result[i]);
             }
@@ -480,6 +514,9 @@ namespace BlenderUnityLive.Editor
             readonly Action<ObjectRecord, LiveLinkObject> applied;
             readonly Action beginAssetBatch;
             readonly Action markSceneChanged;
+            readonly List<Object> createdSubAssets = new List<Object>();
+            readonly Action<Object> recordCreatedSubAsset;
+            readonly HashSet<Object> recordedUndo;
             AssetDatabase.AssetEditingScope assetBatch;
             bool sceneChanged;
             internal int Total { get; }
@@ -492,9 +529,11 @@ namespace BlenderUnityLive.Editor
                 scopeRoot = ActiveRoot(root);
                 includeSelf = IncludeScopeSelf(root);
                 prefab = PrefabStageUtility.GetPrefabStage(root.gameObject) != null;
+                recordedUndo = prefab ? new HashSet<Object>() : null;
                 this.applied = applied;
                 beginAssetBatch = BeginAssetBatch;
                 markSceneChanged = MarkSceneChanged;
+                recordCreatedSubAsset = createdSubAssets.Add;
                 if (message.phase == "geometry")
                 {
                     if (progressive == null) throw new ArgumentException("Hiérarchie progressive absente.");
@@ -528,16 +567,16 @@ namespace BlenderUnityLive.Editor
                 {
                     if (!state.Meshes.TryGetValue(record.meshRef, out Mesh mesh))
                     {
-                        mesh = ImportMesh(container, record.meshRef, record.mesh, beginAssetBatch, shared: true);
+                        mesh = ImportMesh(container, record.meshRef, record.mesh, beginAssetBatch, shared: true, onSubAssetCreated: recordCreatedSubAsset);
                         state.Meshes.Add(record.meshRef, mesh);
                     }
                     if (!state.Palettes.TryGetValue(record.materialRef, out var materials))
                     {
-                        materials = ImportMaterials(container, record.materialRef, record.materials, beginAssetBatch, shared: true);
+                        materials = ImportMaterials(container, record.materialRef, record.materials, beginAssetBatch, shared: true, onSubAssetCreated: recordCreatedSubAsset);
                         state.Palettes.Add(record.materialRef, materials);
                     }
-                    LiveLinkObject marker = state.Targets[record.id];
-                    if (marker == null || !marker.transform.IsChildOf(scopeRoot) ||
+                    if (root == null || scopeRoot == null || !state.Targets.TryGetValue(record.id, out var marker) ||
+                        marker == null || !marker.transform.IsChildOf(scopeRoot) ||
                         !marker.TryGetComponent<MeshFilter>(out var filter) || !marker.TryGetComponent<MeshRenderer>(out var renderer))
                         throw new InvalidOperationException("Un objet Unity a changé pendant l'import. Reprendre depuis la hiérarchie Blender.");
                     ApplyMeshReferences(filter, renderer, mesh, materials, markSceneChanged, false);
@@ -595,6 +634,12 @@ namespace BlenderUnityLive.Editor
                     catch
                     {
                         Undo.RevertAllDownToGroup(group);
+                        if (container != null && createdSubAssets.Count > 0)
+                        {
+                            foreach (Object sub in createdSubAssets)
+                                LiveLinkAssetStore.RemoveSubAsset(container, sub);
+                            LiveLinkAssetStore.MarkDirty(container);
+                        }
                         throw;
                     }
                     finally { Undo.IncrementCurrentGroup(); }
@@ -647,13 +692,17 @@ namespace BlenderUnityLive.Editor
                     child.localScale = localScale;
                 }
 
+                if (root == null || scopeRoot == null)
+                    throw new InvalidOperationException("La racine liée a été supprimée pendant l'import.");
+
                 // Detach survivors so destruction of a parent cannot remove them.
                 if (removals.Count != 0)
                     foreach (var pair in markers)
                     {
+                        if (pair.Value == null) continue;
                         Transform child = pair.Value.transform;
                         if (includeSelf && child == scopeRoot) continue;
-                        if (!removals.Contains(pair.Key) && child.parent != scopeRoot)
+                        if (!removals.Contains(pair.Key) && child.parent != null && child.parent != scopeRoot)
                         {
                             var parent = child.parent.GetComponent<LiveLinkObject>();
                             if (parent != null && removals.Contains(parent.id))
@@ -696,18 +745,27 @@ namespace BlenderUnityLive.Editor
                 Dictionary<string, ObjectRecord> incomingParents = null;
                 foreach (ObjectRecord record in incoming)
                 {
-                    var marker = markers[record.id];
+                    if (root == null || scopeRoot == null)
+                        throw new InvalidOperationException("La racine liée a été supprimée pendant l'import.");
+                    if (!markers.TryGetValue(record.id, out var marker) || marker == null)
+                    {
+                        Applied++;
+                        yield return 0;
+                        continue;
+                    }
                     Transform t = marker.transform;
                     if (reparent?.Contains(record.id) == true)
                     {
                         MarkSceneChanged();
-                        Transform targetParent = string.IsNullOrEmpty(record.parentId) ? scopeRoot : markers[record.parentId].transform;
+                        Transform targetParent = string.IsNullOrEmpty(record.parentId) ||
+                            !markers.TryGetValue(record.parentId, out var parentMarker) || parentMarker == null
+                            ? scopeRoot : parentMarker.transform;
                         Reparent(t, targetParent, false);
                     }
                     var position = V3(record.position);
                     var rotation = new Quaternion(record.rotation[0], record.rotation[1], record.rotation[2], record.rotation[3]).normalized;
                     if (HasDirectOrientation(marker.gameObject)) rotation *= ComponentRotation;
-                    bool hasSyncedParent = includeSelf ? (t != scopeRoot && t.parent != null) : (t.parent != scopeRoot);
+                    bool hasSyncedParent = includeSelf ? (t != scopeRoot && t.parent != null) : (t.parent != null && t.parent != scopeRoot);
                     if (hasSyncedParent && !string.IsNullOrEmpty(record.parentId) && HasDirectOrientation(t.parent.gameObject))
                     {
                         Quaternion inverse = Quaternion.Inverse(ComponentRotation);
@@ -721,17 +779,25 @@ namespace BlenderUnityLive.Editor
                     if (includeSelf && t != scopeRoot && string.IsNullOrEmpty(record.parentId))
                     {
                         MarkSceneChanged();
-                        RecordChange(t, prefab);
-                        Reparent(t, scopeRoot.parent, false);
-                        t.SetLocalPositionAndRotation(position, rotation);
-                        t.localScale = scale;
-                        Reparent(t, scopeRoot, true);
+                        RecordChange(t, prefab, recordedUndo);
+                        if (HasNearZeroScale(scopeRoot.localScale))
+                        {
+                            t.SetLocalPositionAndRotation(position, rotation);
+                            t.localScale = scale;
+                        }
+                        else
+                        {
+                            Reparent(t, scopeRoot.parent, false);
+                            t.SetLocalPositionAndRotation(position, rotation);
+                            t.localScale = scale;
+                            Reparent(t, scopeRoot, true);
+                        }
                         EditorUtility.SetDirty(t);
                     }
                     else if (!t.localPosition.Equals(position) || !t.localRotation.Equals(rotation) || !t.localScale.Equals(scale))
                     {
                         MarkSceneChanged();
-                        RecordChange(t, prefab);
+                        RecordChange(t, prefab, recordedUndo);
                         t.SetLocalPositionAndRotation(position, rotation);
                         t.localScale = scale;
                         EditorUtility.SetDirty(t);
@@ -742,17 +808,17 @@ namespace BlenderUnityLive.Editor
                         if (go.name != record.name)
                         {
                             MarkSceneChanged();
-                            RecordChange(go, prefab);
+                            RecordChange(go, prefab, recordedUndo);
                             go.name = record.name;
                             EditorUtility.SetDirty(go);
                         }
                         if (record.meshRef != null) sharedMeshes ??= new Dictionary<string, Mesh>();
                         if (record.materialRef != null) sharedMaterials ??= new Dictionary<string, Material[]>();
-                        ApplyComponents(marker, record, container, beginAssetBatch, markSceneChanged, prefab, sharedMeshes, sharedMaterials);
+                        ApplyComponents(marker, record, container, beginAssetBatch, markSceneChanged, prefab, sharedMeshes, sharedMaterials, recordCreatedSubAsset, recordedUndo);
                         if (go.activeSelf != record.visible)
                         {
                             MarkSceneChanged();
-                            RecordChange(go, prefab);
+                            RecordChange(go, prefab, recordedUndo);
                             go.SetActive(record.visible);
                             EditorUtility.SetDirty(go);
                         }
@@ -790,7 +856,7 @@ namespace BlenderUnityLive.Editor
 
         static void ApplyComponents(LiveLinkObject marker, ObjectRecord record, LiveLinkAssetStore.ContainerHandle container,
             Action beginAssetBatch, Action markChanged, bool undo, Dictionary<string, Mesh> sharedMeshes,
-            Dictionary<string, Material[]> sharedMaterials)
+            Dictionary<string, Material[]> sharedMaterials, Action<Object> onSubAssetCreated = null, HashSet<Object> recordedUndo = null)
         {
             GameObject go = marker.gameObject;
             if (record.kind != "MESH")
@@ -811,18 +877,24 @@ namespace BlenderUnityLive.Editor
                 MeshRenderer renderer = go.GetComponent<MeshRenderer>();
                 if (renderer == null) { markChanged(); renderer = AddComponent<MeshRenderer>(go, undo); }
                 Mesh mesh = null;
-                if (record.mesh != null && (record.meshRef == null || !sharedMeshes.TryGetValue(record.meshRef, out mesh)))
+                if (record.meshRef == null || !sharedMeshes.TryGetValue(record.meshRef, out mesh))
                 {
-                    mesh = ImportMesh(container, record.meshRef ?? record.id, record.mesh, beginAssetBatch, record.meshRef != null, undo);
-                    if (record.meshRef != null) sharedMeshes.Add(record.meshRef, mesh);
+                    if (record.mesh != null)
+                    {
+                        mesh = ImportMesh(container, record.meshRef ?? record.id, record.mesh, beginAssetBatch, record.meshRef != null, undo, onSubAssetCreated, recordedUndo);
+                        if (record.meshRef != null) sharedMeshes.Add(record.meshRef, mesh);
+                    }
                 }
                 Material[] materials = null;
-                if (record.materials != null && (record.materialRef == null || !sharedMaterials.TryGetValue(record.materialRef, out materials)))
+                if (record.materialRef == null || !sharedMaterials.TryGetValue(record.materialRef, out materials))
                 {
-                    materials = ImportMaterials(container, record.materialRef ?? record.id, record.materials, beginAssetBatch, record.materialRef != null, undo);
-                    if (record.materialRef != null) sharedMaterials.Add(record.materialRef, materials);
+                    if (record.materials != null)
+                    {
+                        materials = ImportMaterials(container, record.materialRef ?? record.id, record.materials, beginAssetBatch, record.materialRef != null, undo, onSubAssetCreated, recordedUndo);
+                        if (record.materialRef != null) sharedMaterials.Add(record.materialRef, materials);
+                    }
                 }
-                ApplyMeshReferences(filter, renderer, mesh, materials, markChanged, undo);
+                ApplyMeshReferences(filter, renderer, mesh, materials, markChanged, undo, recordedUndo);
             }
             else if (record.kind == "CAMERA")
             {
@@ -836,7 +908,7 @@ namespace BlenderUnityLive.Editor
                     camera.orthographicSize != record.camera.orthoSize || camera.nearClipPlane != record.camera.near || camera.farClipPlane != record.camera.far))
                 {
                     markChanged();
-                    RecordChange(camera, undo);
+                    RecordChange(camera, undo, recordedUndo);
                     camera.orthographic = record.camera.orthographic;
                     camera.fieldOfView = record.camera.fov;
                     camera.orthographicSize = record.camera.orthoSize;
@@ -861,7 +933,7 @@ namespace BlenderUnityLive.Editor
                     light.range != record.light.range || light.spotAngle != record.light.spotAngle)
                 {
                     markChanged();
-                    RecordChange(light, undo);
+                    RecordChange(light, undo, recordedUndo);
                     light.type = type;
                     light.color = color;
                     light.intensity = intensity;
@@ -872,19 +944,19 @@ namespace BlenderUnityLive.Editor
             }
         }
 
-        static void ApplyMeshReferences(MeshFilter filter, MeshRenderer renderer, Mesh mesh, Material[] materials, Action markChanged, bool undo)
+        static void ApplyMeshReferences(MeshFilter filter, MeshRenderer renderer, Mesh mesh, Material[] materials, Action markChanged, bool undo, HashSet<Object> recordedUndo = null)
         {
             if (mesh != null && filter.sharedMesh != mesh)
             {
                 markChanged();
-                RecordChange(filter, undo);
+                RecordChange(filter, undo, recordedUndo);
                 filter.sharedMesh = mesh;
                 EditorUtility.SetDirty(filter);
             }
             if (materials == null) return;
             if (renderer.sharedMaterials.SequenceEqual(materials)) return;
             markChanged();
-            RecordChange(renderer, undo);
+            RecordChange(renderer, undo, recordedUndo);
             renderer.sharedMaterials = materials;
             EditorUtility.SetDirty(renderer);
         }
@@ -901,14 +973,14 @@ namespace BlenderUnityLive.Editor
         }
 
         static Mesh ImportMesh(LiveLinkAssetStore.ContainerHandle container, string id, MeshRecord record,
-            Action beginAssetBatch, bool shared = false, bool undo = false)
+            Action beginAssetBatch, bool shared = false, bool undo = false, Action<Object> onSubAssetCreated = null, HashSet<Object> recordedUndo = null)
         {
             string key = Guid.Parse(id).ToString("N") + (shared ? "_shared_mesh" : "_mesh");
             Mesh mesh = LiveLinkAssetStore.FindMesh(container, key);
             bool create = mesh == null;
             if (!create && LiveLinkMeshCache.ReuseIfUnchanged(mesh, record)) return mesh;
             if (create) mesh = new Mesh { name = key };
-            else RecordChange(mesh, undo);
+            else RecordChange(mesh, undo, recordedUndo);
             mesh.Clear();
             int count = record.vertices.Length / 3;
             mesh.indexFormat = count > 65535 ? IndexFormat.UInt32 : IndexFormat.UInt16;
@@ -933,7 +1005,10 @@ namespace BlenderUnityLive.Editor
             mesh.RecalculateBounds();
             if (record.uv != null && record.uv.Length > 0 && mesh.subMeshCount > 0) mesh.RecalculateTangents();
             if (create)
+            {
                 LiveLinkAssetStore.AddMesh(container, mesh, beginAssetBatch);
+                onSubAssetCreated?.Invoke(mesh);
+            }
             else
                 LiveLinkAssetStore.MarkDirty(container, mesh);
             LiveLinkMeshCache.PrimeFromImport(mesh, record);
@@ -941,7 +1016,7 @@ namespace BlenderUnityLive.Editor
         }
 
         static Material[] ImportMaterials(LiveLinkAssetStore.ContainerHandle container, string id, MaterialRecord[] records,
-            Action beginAssetBatch, bool shared = false, bool undo = false)
+            Action beginAssetBatch, bool shared = false, bool undo = false, Action<Object> onSubAssetCreated = null, HashSet<Object> recordedUndo = null)
         {
             var result = new Material[records.Length];
             if (records.Length == 0) return result;
@@ -957,7 +1032,7 @@ namespace BlenderUnityLive.Editor
                     if (shader == null) shader = ImportShader();
                     material = new Material(shader) { name = key };
                 }
-                else RecordChange(material, undo);
+                else RecordChange(material, undo, recordedUndo);
                 MaterialRecord record = records[i];
                 bool changed = material.name != key;
                 if (changed) material.name = key;
@@ -974,7 +1049,10 @@ namespace BlenderUnityLive.Editor
                 changed |= SetFloatIfChanged(material, "_Smoothness", 1 - record.roughness);
                 changed |= SetFloatIfChanged(material, "_Glossiness", 1 - record.roughness);
                 if (create)
+                {
                     LiveLinkAssetStore.AddMaterial(container, material, beginAssetBatch);
+                    onSubAssetCreated?.Invoke(material);
+                }
                 else if (changed)
                     LiveLinkAssetStore.MarkDirty(container, material);
                 result[i] = material;
@@ -989,7 +1067,10 @@ namespace BlenderUnityLive.Editor
             Shader shader = name.Contains("HDRenderPipeline") ? Shader.Find("HDRP/Lit")
                 : name.Length > 0 ? Shader.Find("Universal Render Pipeline/Lit") : Shader.Find("Standard");
             if (shader == null) shader = Shader.Find("Standard");
-            return shader != null ? shader : Shader.Find("Hidden/InternalErrorShader");
+            if (shader == null) shader = Shader.Find("Sprites/Default");
+            if (shader == null) shader = Shader.Find("Hidden/InternalErrorShader");
+            if (shader == null) throw new InvalidOperationException("Aucun shader par défaut disponible pour créer le matériau.");
+            return shader;
         }
 
         static bool SetColorIfChanged(Material material, string property, Color value)

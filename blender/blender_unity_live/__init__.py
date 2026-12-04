@@ -53,6 +53,10 @@ class SyncConflict(ValueError):
     pass
 
 
+class PayloadTooLargeError(ValueError):
+    pass
+
+
 def _overlap(a, b):
     if a == set() or b == set():
         return False
@@ -159,8 +163,13 @@ def _unit(scene):
     return max(1e-9, float(scene.unit_settings.scale_length))
 
 
+def _finite(value, default=0.0):
+    value = float(value)
+    return value if math.isfinite(value) else default
+
+
 def _rounded(values):
-    return [round(float(v), 6) for v in values]
+    return [round(_finite(v), 6) for v in values]
 
 
 def _mesh_signature(mesh):
@@ -194,7 +203,7 @@ def _mesh_to_json(mesh):
 def _shared_mesh_key(obj, unit):
     """Only source meshes with no object-dependent evaluation may share a cache."""
     if obj.type == "MESH" and obj.mode == "OBJECT" and not obj.modifiers and not obj.data.shape_keys:
-        return obj.data.as_pointer(), unit
+        return obj.data.as_pointer(), unit, len(obj.material_slots)
     return None
 
 
@@ -236,8 +245,8 @@ def _material_record(material):
             metallic = node.inputs["Metallic"].default_value
             roughness = node.inputs["Roughness"].default_value
     return {"name": material.name if material else "Material",
-            "color": _rounded(color), "metallic": round(float(metallic), 6),
-            "roughness": round(float(roughness), 6)}
+            "color": _rounded(color), "metallic": round(_finite(metallic), 6),
+            "roughness": round(_finite(roughness, .5), 6)}
 
 
 def _mesh_record(obj, depsgraph, unit):
@@ -287,7 +296,9 @@ def _mesh_record(obj, depsgraph, unit):
         )
 
         unique_pos = positions[vertex_indices[first_idx]] * unit
-        vertices = np.ascontiguousarray(np.round(unique_pos[:, (0, 2, 1)], 6), dtype="<f4").ravel()
+        pos_clean = np.nan_to_num(unique_pos[:, (0, 2, 1)], nan=0.0, posinf=0.0, neginf=0.0)
+        vertices = np.ascontiguousarray(np.round(pos_clean, 6), dtype="<f4").ravel()
+        vertices += 0.0
         normals = np.ascontiguousarray(n_clean[first_idx], dtype="<f4").ravel()
         uv = np.ascontiguousarray(uv_clean[first_idx], dtype="<f4").ravel()
 
@@ -329,11 +340,18 @@ def _object_transform(obj, parent, depsgraph, unit):
             "scale": _rounded((scale.x, scale.z, scale.y))}
 
 
+def _is_hidden(obj):
+    try:
+        return bool(obj.hide_render or obj.hide_get())
+    except RuntimeError:
+        return True
+
+
 def _metadata(obj, ident, ids, depsgraph, unit, material_cache=None):
     parent_id = ids.get(obj.parent, "")
     result = {"id": ident, "name": obj.name, "kind": _kind(obj), "parentId": parent_id,
               **_object_transform(obj, obj.parent if parent_id else None, depsgraph, unit),
-              "visible": not (obj.hide_render or obj.hide_get())}
+              "visible": not _is_hidden(obj)}
     if result["kind"] == "MESH":
         def record(material):
             if material_cache is None:
@@ -347,19 +365,19 @@ def _metadata(obj, ident, ids, depsgraph, unit, material_cache=None):
     elif result["kind"] == "LIGHT":
         light = obj.data
         result["light"] = {"type": light.type, "color": _rounded(light.color),
-                           "energy": round(light.energy, 6),
-                           "range": round(light.cutoff_distance * unit, 6),
-                           "spotAngle": round(math.degrees(light.spot_size), 6) if light.type == "SPOT" else 45}
+                           "energy": round(_finite(light.energy), 6),
+                           "range": round(_finite(light.cutoff_distance * unit), 6),
+                           "spotAngle": round(_finite(math.degrees(light.spot_size), 45), 6) if light.type == "SPOT" else 45}
     elif result["kind"] == "CAMERA":
         camera = obj.data
         # Render aspect and sensor fit affect the actual vertical camera angle.
         frame = camera.view_frame(scene=bpy.context.scene)
-        vertical = max(abs(corner.y / corner.z) for corner in frame) if camera.type != "ORTHO" else 0
+        vertical = max((abs(corner.y / corner.z) for corner in frame if abs(corner.z) > 1e-9), default=0) if camera.type != "ORTHO" else 0
         result["camera"] = {"orthographic": camera.type == "ORTHO",
-                            "fov": round(math.degrees(2 * math.atan(vertical)), 6) if vertical else 50,
-                            "orthoSize": round(max(abs(corner.y) for corner in frame) * unit, 6),
-                            "near": round(camera.clip_start * unit, 6),
-                            "far": round(camera.clip_end * unit, 6)}
+                            "fov": round(_finite(math.degrees(2 * math.atan(vertical)), 50), 6) if vertical else 50,
+                            "orthoSize": round(_finite(max((abs(corner.y) for corner in frame), default=5) * unit, 5), 6),
+                            "near": round(_finite(camera.clip_start * unit, .1), 6),
+                            "far": round(_finite(camera.clip_end * unit, 1000), 6)}
     return result
 
 
@@ -468,10 +486,15 @@ class Bridge:
         self.outgoing.clear()
         self.frames = Frames()
         self.next_connect = time.monotonic() + retry_delay
+        _dirty_objects.clear()
+        _dirty_data.clear()
         self.status(reason)
 
     def queue(self, message):
-        payload = encode(message)
+        try:
+            payload = encode(message)
+        except ValueError as error:
+            raise PayloadTooLargeError(str(error)) from error
         if len(self.outgoing) + len(payload) > MAX_FRAME + 1:
             raise ValueError("Envoi saturé : réduire la scène ou la fréquence")
         self.outgoing.extend(payload)
@@ -493,7 +516,10 @@ class Bridge:
 
     def queue_sync(self, message):
         seq = self.sequence + 1
-        payload = encode(dict(message, sequence=seq))
+        try:
+            payload = encode(dict(message, sequence=seq))
+        except ValueError as error:
+            raise PayloadTooLargeError(str(error)) from error
         if len(self.pending) >= 16 or sum(map(len, self.pending.values())) + len(payload) > MAX_FRAME * 2:
             raise ValueError("Trop de changements en attente")
         self.sequence = seq
@@ -519,6 +545,7 @@ class Bridge:
         self.preview_camera_supported = message.get("previewCamera") == 1
         if resume:
             if message["session"] != self.peer_session:
+                self.peer_session = None
                 raise ValueError("La session Unity a changé pendant la reprise")
             self.awaiting_unity_init = False
             self.awaiting_unity_add = False
@@ -578,8 +605,12 @@ class Bridge:
                 self.close("En attente de Unity…")
                 return
             self.connecting = False
+            scene = self.scene
+            if scene is None:
+                self.close("Scène introuvable")
+                return
             col = self._sync_collection()
-            scene_name = f"{self.scene.name} · {col.name}" if col is not None else self.scene.name
+            scene_name = f"{scene.name} · {col.name}" if col is not None else scene.name
             hello = self.envelope("hello")
             hello.update(live=1, progressive=1, unityInit=1, sceneId=self.scene_id, sceneName=scene_name,
                          resume=self.peer_session is not None, received=self.remote_revision)
@@ -625,7 +656,10 @@ class Bridge:
                             self.status(str(conflict)[:155])
                             self.blocked = True
                             self.ready = False
-                            self.queue(dict(self.envelope("notice"), status=str(conflict)[:250]))
+                            try:
+                                self.queue(dict(self.envelope("notice"), status=str(conflict)[:250]))
+                            except ValueError:
+                                pass
                             continue
                         self.remote_revision = seq
                     self.ack_due = True
@@ -1062,7 +1096,18 @@ class Bridge:
             remaining_bytes -= size
             remaining_raw -= raw
         if batch:
-            self.queue_sync(dict(self.envelope("sync"), phase="geometry", full=False, objects=batch, deleted=[]))
+            try:
+                self.queue_sync(dict(self.envelope("sync"), phase="geometry", full=False, objects=batch, deleted=[]))
+            except PayloadTooLargeError as error:
+                self.blocked = True
+                self.ready = False
+                self.stream = None
+                self.status(str(error)[:155])
+                try:
+                    self.queue(dict(self.envelope("notice"), status=str(error)[:250]))
+                except ValueError:
+                    pass
+                return
         self.status(f'Maillages {stream["cursor"]}/{len(meshes)} · {self.peer_name}')
 
     def restart_stream(self):
@@ -1192,7 +1237,9 @@ class Bridge:
                             if col in subtree:
                                 col.objects.unlink(obj)
                     else:
+                        old_data = obj.data
                         bpy.data.objects.remove(obj, do_unlink=True)
+                        _cleanup_orphaned_data(old_data)
             if not transform_only:
                 for record in records:
                     ident = record["id"]
@@ -1222,7 +1269,10 @@ class Bridge:
                     obj.scale = (s[0], s[2], s[1])
                 if not transform_only:
                     visible = record.get("visible", True)
-                    obj.hide_set(not visible)
+                    try:
+                        obj.hide_set(not visible)
+                    except RuntimeError:
+                        pass
                     obj.hide_render = not visible
             bpy.context.view_layer.update()
             if transform_only:
@@ -1260,6 +1310,21 @@ class Bridge:
             _applying = False
 
 
+def _cleanup_orphaned_data(data):
+    if data is None or data.users != 0:
+        return
+    materials = list(getattr(data, "materials", ()))
+    if isinstance(data, bpy.types.Mesh):
+        bpy.data.meshes.remove(data)
+    elif isinstance(data, bpy.types.Light):
+        bpy.data.lights.remove(data)
+    elif isinstance(data, bpy.types.Camera):
+        bpy.data.cameras.remove(data)
+    for mat in materials:
+        if mat and mat.users == 0 and mat.name.startswith("BUL_"):
+            bpy.data.materials.remove(mat)
+
+
 def _ensure_object(scene, obj, record, target_collection=None):
     kind = record["kind"]
     if obj and obj.type == kind:
@@ -1286,7 +1351,9 @@ def _ensure_object(scene, obj, record, target_collection=None):
             world = child.matrix_world.copy()
             child.parent = replacement
             child.matrix_world = world
+        old_data = obj.data
         bpy.data.objects.remove(obj, do_unlink=True)
+        _cleanup_orphaned_data(old_data)
     else:
         collection = target_collection
         if collection is None:
@@ -1307,10 +1374,18 @@ def _apply_payload(obj, record, unit):
         points = [(vertices[i] / unit, vertices[i + 2] / unit, vertices[i + 1] / unit)
                   for i in range(0, len(vertices), 3)]
         faces, slots = [], []
+        seen_faces = set()
         for slot, submesh in enumerate(payload.get("submeshes", [])):
             triangles = submesh["triangles"]
             for i in range(0, len(triangles), 3):
-                faces.append((triangles[i], triangles[i + 2], triangles[i + 1]))
+                a, b, c = triangles[i], triangles[i + 2], triangles[i + 1]
+                if a == b or b == c or a == c:
+                    continue
+                face_key = tuple(sorted((a, b, c)))
+                if face_key in seen_faces:
+                    continue
+                seen_faces.add(face_key)
+                faces.append((a, b, c))
                 slots.append(slot)
         mesh = bpy.data.meshes.new(obj.name + "_LiveMesh")
         mesh.from_pydata(points, [], faces)
@@ -1338,7 +1413,7 @@ def _apply_payload(obj, record, unit):
         if old.users == 0:
             bpy.data.meshes.remove(old)
     if record.get("materials") is not None and obj.type == "MESH":
-        if obj.data.users > 1:
+        if obj.data.users > 1 or obj.data.library is not None:
             obj.data = obj.data.copy()
         old_materials = list(obj.data.materials)
         obj.data.materials.clear()
@@ -1361,10 +1436,13 @@ def _apply_payload(obj, record, unit):
     if payload is not None and obj.type == "MESH":
         # Blender clamps material_index while there are no slots, so assign it
         # only after the final material list has been installed.
-        for polygon, slot in zip(obj.data.polygons, slots):
-            polygon.material_index = slot
+        if slots and len(slots) == len(obj.data.polygons):
+            for polygon, slot in zip(obj.data.polygons, slots):
+                polygon.material_index = slot
     light = record.get("light")
     if light and obj.type == "LIGHT":
+        if obj.data.library is not None:
+            obj.data = obj.data.copy()
         obj.data.type = light["type"]
         obj.data.color = tuple(max(0, min(1, v)) for v in light["color"])
         obj.data.energy = max(0, light.get("energy", 100))
@@ -1373,6 +1451,8 @@ def _apply_payload(obj, record, unit):
             obj.data.spot_size = math.radians(max(1, min(179, light.get("spotAngle", 45))))
     camera = record.get("camera")
     if camera and obj.type == "CAMERA":
+        if obj.data.library is not None:
+            obj.data = obj.data.copy()
         obj.data.type = "ORTHO" if camera.get("orthographic") else "PERSP"
         obj.data.sensor_fit = "VERTICAL"
         obj.data.angle_y = math.radians(max(1, min(179, camera.get("fov", 50))))
@@ -1383,7 +1463,11 @@ def _apply_payload(obj, record, unit):
 
 @persistent
 def _depsgraph_changed(scene, depsgraph):
+    global _all_geometry_dirty
     if not _bridge:
+        return
+    if _paused or _bridge.blocked or not _bridge.ready:
+        _all_geometry_dirty = True
         return
     track_transforms = (_bridge.ready and scene.session_uid == _bridge.scene_uid
                         and scene.bul_settings.unity_preview)
@@ -1441,7 +1525,7 @@ def _timer():
     try:
         bridge.network()
         now = time.monotonic()
-        if bridge.stream is not None or bridge.full or now - bridge.last_tick >= 1 / max(1, bridge.scene.bul_settings.rate):
+        if bridge.stream is not None or bridge.full or now - bridge.last_tick >= 1 / max(1, scene.bul_settings.rate):
             bridge.last_tick = now
             bridge.sync()
         elif scene.bul_settings.unity_preview:
@@ -1450,8 +1534,20 @@ def _timer():
         bridge.flush()
         bridge.display_preview(scene)
     except (OSError, ValueError, RuntimeError, ReferenceError, TypeError, KeyError, OverflowError) as error:
-        if isinstance(error, ConnectionError) and (bridge.ready or bridge.blocked):
-            bridge.close("Reconnexion à Unity…", retry_delay=0.25)
+        if isinstance(error, ConnectionError):
+            if bridge.ready or bridge.blocked:
+                bridge.close("Reconnexion à Unity…", retry_delay=0.25)
+            else:
+                bridge.close("En attente de Unity…", retry_delay=1.0)
+        elif isinstance(error, PayloadTooLargeError):
+            bridge.blocked = True
+            bridge.ready = False
+            bridge.stream = None
+            bridge.status(str(error)[:155])
+            try:
+                bridge.queue(dict(bridge.envelope("notice"), status=str(error)[:250]))
+            except ValueError:
+                pass
         else:
             print("[Blender Unity Live]", type(error).__name__, error)
             bridge.close("Erreur : " + str(error)[:160])
@@ -1477,6 +1573,8 @@ def _stop():
     if _bridge:
         _bridge.close()
         _bridge = None
+    _dirty_objects.clear()
+    _dirty_data.clear()
 
 
 def _preview_mode_updated(_self, context):
@@ -1634,7 +1732,13 @@ class BUL_OT_open_preview_docked(bpy.types.Operator):
         if context.area is None or context.screen is None:
             return {"CANCELLED"}
         before = set(context.screen.areas)
-        bpy.ops.screen.area_split(direction="VERTICAL", factor=0.35)
+        try:
+            result = bpy.ops.screen.area_split(direction="VERTICAL", factor=0.35)
+        except RuntimeError as error:
+            self.report({"WARNING"}, str(error))
+            return {"CANCELLED"}
+        if "FINISHED" not in result:
+            return {"CANCELLED"}
         created = [area for area in context.screen.areas if area not in before]
         if not created:
             return {"CANCELLED"}
@@ -1692,6 +1796,12 @@ class BUL_OT_stop(bpy.types.Operator):
         global _paused, _bridge
         _paused = True
         if _bridge:
+            if _bridge.stream is not None:
+                _bridge.restart_stream()
+            _bridge.pending.clear()
+            _bridge.pending_fields.clear()
+            _bridge.unsent.clear()
+            _bridge.peer_session = None
             _bridge.close("En pause")
             if _bridge.scene is None:
                 _bridge = None
@@ -1763,11 +1873,15 @@ def register():
     preview.ensure_editor_handler()
     wm = getattr(bpy.context, "window_manager", None)
     kc = wm.keyconfigs.addon if wm else None
+    for km, kmi in _keymaps:
+        km.keymap_items.remove(kmi)
+    _keymaps.clear()
     if kc is not None:
         km = kc.keymaps.new(name="3D View", space_type="VIEW_3D")
         kmi = km.keymap_items.new("bul.preview_interact", "LEFTMOUSE", "PRESS", head=True)
         _keymaps.append((km, kmi))
-    bpy.app.timers.register(_timer, first_interval=.1, persistent=True)
+    if not bpy.app.timers.is_registered(_timer):
+        bpy.app.timers.register(_timer, first_interval=.1, persistent=True)
     for handlers, callback in ((bpy.app.handlers.depsgraph_update_post, _depsgraph_changed),
                                (bpy.app.handlers.undo_post, _undo_changed),
                                (bpy.app.handlers.redo_post, _undo_changed),

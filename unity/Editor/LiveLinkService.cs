@@ -47,10 +47,11 @@ namespace BlenderUnityLive.Editor
         static bool scopeWasAssigned;
         static PrefabStage inspectedStage;
         static GameObject inspectedPrefab;
-        static string inspectedPrefabGuid, prefabSupportError;
+        static string inspectedAssetPath, inspectedPrefabGuid, prefabSupportError;
         static bool suppressSceneAutoConnect;
         static double nextListen;
         static double nextTick;
+        static double nextValidate;
         static double nextSave;
         static double lastRemoteActivity;
         static bool pendingImmediatePreview;
@@ -114,16 +115,25 @@ namespace BlenderUnityLive.Editor
         static string InspectPrefab(PrefabStage stage)
         {
             if (stage == null) return null;
-            if (inspectedStage == stage) return prefabSupportError;
+            string assetPath = stage.assetPath ?? "";
+            string guid = string.IsNullOrEmpty(assetPath) ? "" : AssetDatabase.AssetPathToGUID(assetPath);
+            if (inspectedStage == stage && inspectedAssetPath == assetPath && inspectedPrefabGuid == guid &&
+                (inspectedPrefab != null || string.IsNullOrEmpty(assetPath)))
+                return prefabSupportError;
             inspectedStage = stage;
-            if (string.IsNullOrEmpty(stage.assetPath))
+            inspectedAssetPath = assetPath;
+            if (string.IsNullOrEmpty(assetPath))
+            {
+                inspectedPrefab = null;
+                inspectedPrefabGuid = "";
                 return prefabSupportError = "Enregistrer le prefab dans Assets avant de le lier.";
-            inspectedPrefab = AssetDatabase.LoadAssetAtPath<GameObject>(stage.assetPath);
-            inspectedPrefabGuid = AssetDatabase.AssetPathToGUID(stage.assetPath);
+            }
+            inspectedPrefab = AssetDatabase.LoadAssetAtPath<GameObject>(assetPath);
+            inspectedPrefabGuid = guid;
             if (inspectedPrefab != null && PrefabUtility.GetPrefabAssetType(inspectedPrefab) == PrefabAssetType.Variant)
                 return prefabSupportError = "Les Prefab Variants ne peuvent pas être liés directement. Ouvrir le prefab de base.";
             if (inspectedPrefab == null || !Guid.TryParse(inspectedPrefabGuid, out _) ||
-                !stage.assetPath.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase) || PrefabUtility.IsPartOfImmutablePrefab(inspectedPrefab))
+                !assetPath.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase) || PrefabUtility.IsPartOfImmutablePrefab(inspectedPrefab))
                 return prefabSupportError = "Impossible de lier un prefab en lecture seule ou un prefab de modèle.";
             return prefabSupportError = null;
         }
@@ -169,11 +179,14 @@ namespace BlenderUnityLive.Editor
             ResetHistory();
             Root = null;
             nextListen = 0;
+            nextValidate = 0;
             awaitingDirection = false;
             pendingPushFromUnity = false;
             pendingPushReplace = true;
             lastValidatedScope = null;
             scopeWasAssigned = false;
+            inspectedStage = null;
+            inspectedAssetPath = null;
             currentSourceScene = confirmedScene = rejectedScene = PeerName = null;
             LastError = "";
         }
@@ -400,6 +413,7 @@ namespace BlenderUnityLive.Editor
             if (!focused) return;
             ResumePrefabAutoSave();
             nextTick = 0;
+            nextValidate = 0;
             if (LiveLinkPreview.IsEnabled) SceneView.RepaintAll();
         }
 
@@ -748,7 +762,8 @@ namespace BlenderUnityLive.Editor
             foreach (GameObject go in selected)
             {
                 if (go == scopeRoot.gameObject || go.transform.IsChildOf(scopeRoot) || scopeRoot.IsChildOf(go.transform) ||
-                    go.GetComponent<LiveLinkGenerated>() != null || go.GetComponent<LiveLinkRoot>() != null) continue;
+                    go.GetComponent<LiveLinkGenerated>() != null || go.GetComponent<LiveLinkRoot>() != null ||
+                    go.GetComponentInChildren<LiveLinkRoot>(true) != null || PrefabUtility.IsPartOfPrefabInstance(go)) continue;
                 if (EditorUtility.IsPersistent(go) || go.scene != Root.gameObject.scene) continue;
                 bool parentSelected = false;
                 for (Transform p = go.transform.parent; p != null; p = p.parent) if (chosen.Contains(p.gameObject)) parentSelected = true;
@@ -784,7 +799,13 @@ namespace BlenderUnityLive.Editor
             try
             {
                 bool prefab = IsInPrefabMode;
-                if (hello) ValidateRoot();
+                bool validatedThisTick = false;
+                if (hello && now >= nextValidate)
+                {
+                    ValidateRoot();
+                    validatedThisTick = true;
+                    nextValidate = now + Math.Max(interval, 0.25);
+                }
                 if (!string.IsNullOrEmpty(transport.Error)) { LastError = transport.Error; transport.Error = null; }
                 // Finish applying the current message before processing further deltas or sending changes.
                 if (import != null)
@@ -902,6 +923,12 @@ namespace BlenderUnityLive.Editor
                             if (!PrepareChanges(message, markers)) return;
                         }
                     }
+                    if (!validatedThisTick && hello)
+                    {
+                        ValidateRoot();
+                        validatedThisTick = true;
+                        nextValidate = now + Math.Max(interval, 0.25);
+                    }
                     BeginImport(message, markers, now, transformOnly, deferPreview: true);
                     if (import != null) return;
                 }
@@ -920,6 +947,12 @@ namespace BlenderUnityLive.Editor
                             ? Math.Max(interval, 0.5)
                             : interval;
                         nextTick = now + effectiveInterval;
+                        if (!validatedThisTick && hello)
+                        {
+                            ValidateRoot();
+                            validatedThisTick = true;
+                            nextValidate = now + Math.Max(interval, 0.25);
+                        }
                         SendChanges();
                     }
                 }
@@ -1000,6 +1033,7 @@ namespace BlenderUnityLive.Editor
             {
                 LastError = "Mettre à jour le module Blender avec cette version du lien.";
                 reply.status = LastError;
+                rejectedScene = currentSourceScene;
                 transport.Send(LiveLinkJson.Serialize(reply));
                 return;
             }
@@ -1028,6 +1062,7 @@ namespace BlenderUnityLive.Editor
                 {
                     LastError = "Mettre à jour le module Blender pour envoyer une scène Unity vers Blender.";
                     reply.status = LastError;
+                    rejectedScene = currentSourceScene;
                     transport.Send(LiveLinkJson.Serialize(reply));
                     return;
                 }
@@ -1048,6 +1083,7 @@ namespace BlenderUnityLive.Editor
                 {
                     LastError = "Le contenu Unity dépasse la limite de 64 Mio par message : cibler un groupe plus petit.";
                     reply.status = LastError;
+                    rejectedScene = currentSourceScene;
                     transport.Send(LiveLinkJson.Serialize(reply));
                     return;
                 }
@@ -1156,7 +1192,7 @@ namespace BlenderUnityLive.Editor
 
         static void DiscardStagedPrefab()
         {
-            if (streaming?.PrefabLayout == null) return;
+            if (streaming == null) return;
             streaming = null;
             hasHistory = false;
         }
@@ -1368,7 +1404,7 @@ namespace BlenderUnityLive.Editor
 
         static void SendChanges()
         {
-            var fresh = LiveLinkCodec.Capture(Root);
+            var fresh = LiveLinkCodec.Capture(Root, preferredMarker: id => baseline.TryGetValue(id, out var state) ? state.Marker : null);
             var changed = new List<ObjectRecord>();
             foreach (var pair in fresh)
             {
@@ -1393,7 +1429,13 @@ namespace BlenderUnityLive.Editor
             if (changed.Count > 0 || deleted.Length > 0)
             {
                 var message = new SyncMessage { session = session, sequence = sequence + 1, objects = changed.ToArray(), deleted = deleted };
-                pending = LiveLinkJson.Serialize(message);
+                string serialized = LiveLinkJson.Serialize(message);
+                if (System.Text.Encoding.UTF8.GetByteCount(serialized) + 1 > LocalTransport.MaxFrameBytes)
+                {
+                    Suspend("Les modifications Unity dépassent la limite de 64 Mio par message : cibler un groupe plus petit.", send: true);
+                    return;
+                }
+                pending = serialized;
                 pendingMessage = message;
                 sequence++;
                 transport.Send(pending);

@@ -37,7 +37,10 @@ def decode_frame(message):
             raise ValueError("Image JPEG Unity invalide")
         return "jpg", width, height, raw
     decoder = zlib.decompressobj(-zlib.MAX_WBITS)
-    rgba = decoder.decompress(raw, size + 1)
+    try:
+        rgba = decoder.decompress(raw, size + 1)
+    except zlib.error as error:
+        raise ValueError("Image Unity invalide") from error
     if len(rgba) != size or not decoder.eof or decoder.unused_data:
         raise ValueError("Image Unity incomplète")
     return "rgba", width, height, rgba
@@ -116,6 +119,7 @@ class CameraPreview:
         self.status = ""
         self.active_handle = None
         self._float_buf = None
+        self._batch_cache = {}
 
     def ensure_editor_handler(self):
         if self.image_handle is None and not bpy.app.background:
@@ -146,6 +150,9 @@ class CameraPreview:
 
     def shutdown(self):
         self.clear()
+        dummy = bpy.data.images.get(PREVIEW_IMAGE_NAME)
+        if dummy is not None and dummy.users == 0:
+            bpy.data.images.remove(dummy)
         if self.image_handle is not None:
             bpy.types.SpaceImageEditor.draw_handler_remove(self.image_handle, "WINDOW")
             self.image_handle = None
@@ -154,6 +161,7 @@ class CameraPreview:
         self.texture = None
         self.pending = None
         self._float_buf = None
+        self._batch_cache.clear()
 
     def receive(self, scene, message):
         self.subscribe(scene)
@@ -275,12 +283,18 @@ class CameraPreview:
             return "MOVE"
         return None
 
+    def _cached_batch(self, shader, batch_for_shader, mode, coords):
+        key = (mode, coords)
+        batch = self._batch_cache.get(key)
+        if batch is None:
+            if len(self._batch_cache) >= 24:
+                self._batch_cache.clear()
+            batch = batch_for_shader(shader, mode, {"pos": coords})
+            self._batch_cache[key] = batch
+        return batch
+
     def _draw_quad(self, shader, batch_for_shader, x0, y0, x1, y1, color):
-        batch = batch_for_shader(
-            shader,
-            "TRI_FAN",
-            {"pos": ((x0, y0), (x1, y0), (x1, y1), (x0, y1))},
-        )
+        batch = self._cached_batch(shader, batch_for_shader, "TRI_FAN", ((x0, y0), (x1, y0), (x1, y1), (x0, y1)))
         shader.bind()
         shader.uniform_float("color", color)
         batch.draw(shader)
@@ -314,10 +328,11 @@ class CameraPreview:
             draw_texture_2d(self.texture, (x, y), w, h)
 
             gpu.state.blend_set("ALPHA")
-            border_batch = batch_for_shader(
+            border_batch = self._cached_batch(
                 shader,
+                batch_for_shader,
                 "LINE_LOOP",
-                {"pos": ((x, y), (x + w, y), (x + w, top), (x, top))},
+                ((x, y), (x + w, y), (x + w, top), (x, top)),
             )
             shader.bind()
             shader.uniform_float("color", (0.7, 0.7, 0.7, 0.45))

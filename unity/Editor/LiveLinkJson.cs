@@ -136,7 +136,7 @@ namespace BlenderUnityLive.Editor
             for (int i = 0; i < subs.Length; i++)
             {
                 if (i > 0) b.Append(','); b.Append("{\"triangles\":[");
-                int[] triangles = subs[i].triangles ?? Array.Empty<int>();
+                int[] triangles = subs[i]?.triangles ?? Array.Empty<int>();
                 for (int j = 0; j < triangles.Length; j++) { if (j > 0) b.Append(','); b.Append(triangles[j]); }
                 b.Append("]}");
             }
@@ -149,6 +149,11 @@ namespace BlenderUnityLive.Editor
             for (int i = 0; i < materials.Length; i++)
             {
                 if (i > 0) b.Append(','); MaterialRecord m = materials[i];
+                if (m == null)
+                {
+                    b.Append("{\"name\":\"Material\",\"color\":[0.5,0.5,0.5,1],\"metallic\":0,\"roughness\":0.5}");
+                    continue;
+                }
                 b.Append("{\"name\":"); String(b, m.name); b.Append(",\"color\":"); Floats(b, m.color);
                 b.Append(",\"metallic\":"); Number(b, m.metallic); b.Append(",\"roughness\":"); Number(b, m.roughness); b.Append('}');
             }
@@ -157,7 +162,7 @@ namespace BlenderUnityLive.Editor
 
         static void Number(StringBuilder b, float value)
         {
-            if (float.IsNaN(value) || float.IsInfinity(value)) throw new ArgumentException("Valeur numérique non finie.");
+            if (float.IsNaN(value) || float.IsInfinity(value)) value = 0f;
             b.Append(value.ToString("R", CultureInfo.InvariantCulture));
         }
         static void Floats(StringBuilder b, float[] values)

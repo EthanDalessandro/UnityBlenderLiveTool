@@ -146,8 +146,12 @@ namespace BlenderUnityLive.Editor
             if (ReferenceEquals(a, b)) return true;
             if (a == null || b == null || a.Length != b.Length) return false;
             for (int i = 0; i < a.Length; i++)
-                if (a[i].name != b[i].name || a[i].metallic != b[i].metallic || a[i].roughness != b[i].roughness ||
-                    !SameFloats(a[i].color, b[i].color)) return false;
+            {
+                MaterialRecord ma = a[i], mb = b[i];
+                if (ReferenceEquals(ma, mb)) continue;
+                if (ma == null || mb == null || ma.name != mb.name || ma.metallic != mb.metallic ||
+                    ma.roughness != mb.roughness || !SameFloats(ma.color, mb.color)) return false;
+            }
             return true;
         }
 

@@ -44,7 +44,11 @@ namespace BlenderUnityLive.Editor
                 SceneManager.MoveGameObjectToScene(copy, source.gameObject.scene);
                 copy.name = GameObjectUtility.GetUniqueNameForSibling(null, source.name + " - Copie prefab");
 
-                foreach (var marker in copy.GetComponentsInChildren<LiveLinkGenerated>(true)) Object.DestroyImmediate(marker);
+                foreach (var marker in copy.GetComponentsInChildren<LiveLinkGenerated>(true))
+                {
+                    marker.gameObject.hideFlags &= ~HideFlags.HideInHierarchy;
+                    Object.DestroyImmediate(marker);
+                }
                 foreach (var marker in copy.GetComponentsInChildren<LiveLinkObject>(true)) Object.DestroyImmediate(marker);
                 foreach (var marker in copy.GetComponentsInChildren<LiveLinkRoot>(true)) Object.DestroyImmediate(marker);
 
@@ -66,6 +70,7 @@ namespace BlenderUnityLive.Editor
                 {
                     if (!AssetDatabase.IsValidFolder(ExportFolder)) AssetDatabase.CreateFolder("Assets", "BlenderUnityLiveExports");
                     string safeName = string.Join("_", copy.name.Split(Path.GetInvalidFileNameChars())).TrimEnd(' ', '.');
+                    if (string.IsNullOrEmpty(safeName)) safeName = "LiveLinkCopy";
                     assetPath = AssetDatabase.GenerateUniqueAssetPath(ExportFolder + "/" + safeName + ".asset");
                     using (var batch = new AssetDatabase.AssetEditingScope())
                     {

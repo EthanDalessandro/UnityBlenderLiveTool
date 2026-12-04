@@ -55,9 +55,11 @@ class Frames:
         self.buffer = bytearray()
         self.preview_header = None
         self.preview_bytes = 0
+        self._peak_size = 0
 
     def feed(self, chunk):
         self.buffer.extend(chunk)
+        self._peak_size = max(self._peak_size, len(self.buffer))
         messages = []
         while True:
             if self.preview_header is not None:
@@ -88,6 +90,9 @@ class Frames:
                 self.preview_bytes = message["previewWidth"] * message["previewHeight"] * 4
             else:
                 messages.append(message)
+        if not self.buffer and self._peak_size > 1024 * 1024:
+            self.buffer = bytearray()
+            self._peak_size = 0
         return messages
 
 

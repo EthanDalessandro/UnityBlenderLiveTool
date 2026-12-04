@@ -89,8 +89,11 @@ namespace BlenderUnityLive.Editor
 
         internal void SendPreview(string message, byte[] pixels = null)
         {
-            if (!connected || message.Length > 8 * 1024 * 1024) return;
-            Interlocked.Exchange(ref latestPreview, new PreviewPacket(encoding.GetBytes(message + "\n"), pixels));
+            if (!connected || message == null) return;
+            byte[] header = encoding.GetBytes(message + "\n");
+            long totalBytes = header.Length + (long)(pixels?.Length ?? 0);
+            if (header.Length > 8 * 1024 * 1024 || totalBytes > MaxFrameBytes) return;
+            Interlocked.Exchange(ref latestPreview, new PreviewPacket(header, pixels));
         }
 
         internal void Disconnect()
@@ -98,7 +101,10 @@ namespace BlenderUnityLive.Editor
             lock (clientLock)
             {
                 connected = false;
-                try { client?.Close(); } catch (SocketException) { }
+                try { client?.Close(); }
+                catch (SocketException) { }
+                catch (ObjectDisposedException) { }
+                client = null;
             }
         }
 
@@ -129,7 +135,7 @@ namespace BlenderUnityLive.Editor
                 }
                 catch (Exception ex)
                 {
-                    if (running) Error = ex.Message;
+                    if (running) { Error = ex.Message; running = false; }
                     break;
                 }
                 try
@@ -142,6 +148,7 @@ namespace BlenderUnityLive.Editor
                         ClearOutgoing();
                         connected = true;
                     }
+                    if (incoming.Count >= 128) while (TryRead(out _)) { }
                     incoming.Enqueue(new Incoming(EventKind.Connected));
                     using (var frame = new MemoryStream())
                     {
@@ -199,6 +206,7 @@ namespace BlenderUnityLive.Editor
                                     if (newline < 0) break;
                                     if (frame.Length > 0) QueueFrame(frame);
                                     frame.SetLength(0);
+                                    if (frame.Capacity > 1024 * 1024) frame.Capacity = 0;
                                     offset = newline + 1;
                                 }
                             }
@@ -209,12 +217,13 @@ namespace BlenderUnityLive.Editor
                 }
                 catch (Exception ex)
                 {
-                    if (running) Error = ex.Message;
+                    if (running && connected) Error = ex.Message;
                 }
                 finally
                 {
                     Disconnect();
                     ClearOutgoing();
+                    if (incoming.Count >= 256) while (TryRead(out _)) { }
                     incoming.Enqueue(new Incoming(EventKind.Disconnected));
                 }
             }

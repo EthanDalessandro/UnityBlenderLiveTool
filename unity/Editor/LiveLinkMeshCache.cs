@@ -16,8 +16,10 @@ namespace BlenderUnityLive.Editor
     {
         const double VerifyInterval = 2.0;
         const double UnusedLifetime = 10.0;
+        const double SuppressImportTimeout = 5.0;
         const int MaxMeshesPerUpdate = 8;
         const int VertexBudgetPerUpdate = 250000;
+        const int MaxScratchCapacity = 65536;
         const double MillisecondBudget = 2.0;
 
         sealed class Entry
@@ -39,6 +41,7 @@ namespace BlenderUnityLive.Editor
             internal bool Immediate;
             internal bool Scheduled;
             internal bool ImportPrimed;
+            internal bool Warned;
             internal string AssetPath;
             internal string Error;
         }
@@ -58,7 +61,7 @@ namespace BlenderUnityLive.Editor
         static int cursor;
         static double nextPrune;
         static bool pausedForImport;
-        static readonly HashSet<string> SuppressedImportPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        static readonly Dictionary<string, double> SuppressedImportPaths = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         static readonly MeshRecord Empty = new MeshRecord
         {
             vertices = Array.Empty<float>(), normals = Array.Empty<float>(), uv = Array.Empty<float>(), submeshes = Array.Empty<SubmeshRecord>()
@@ -86,7 +89,15 @@ namespace BlenderUnityLive.Editor
 
         internal static void SuppressContainerImport(string assetPath)
         {
-            if (!string.IsNullOrEmpty(assetPath)) SuppressedImportPaths.Add(assetPath);
+            if (!string.IsNullOrEmpty(assetPath)) SuppressedImportPaths[assetPath] = EditorApplication.timeSinceStartup + SuppressImportTimeout;
+        }
+
+        static void TrimScratch()
+        {
+            if (vertices.Capacity > MaxScratchCapacity) vertices = new List<Vector3>();
+            if (normals.Capacity > MaxScratchCapacity) normals = new List<Vector3>();
+            if (uv.Capacity > MaxScratchCapacity) uv = new List<Vector2>();
+            if (triangles.Capacity > MaxScratchCapacity) triangles = new List<int>();
         }
 
         public static void Clear()
@@ -141,7 +152,7 @@ namespace BlenderUnityLive.Editor
                         entry.ImportPrimed = false;
                         Stamp(entry);
                     }
-                    else if (SuppressedImportPaths.Contains(entryPath))
+                    else if (SuppressedImportPaths.TryGetValue(entryPath, out double expiresAt) && EditorApplication.timeSinceStartup <= expiresAt)
                     {
                         consumed ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                         consumed.Add(entryPath);
@@ -157,7 +168,6 @@ namespace BlenderUnityLive.Editor
         internal static MeshRecord Get(Mesh mesh, string objectName, out string signature)
         {
             if (mesh == null) { signature = "empty-mesh"; return Empty; }
-            if (!mesh.isReadable) throw new InvalidOperationException("Maillage « " + objectName + " » illisible. Activer Read/Write dans ses réglages d'import Unity.");
             var id = GetMeshId(mesh);
             if (!Entries.TryGetValue(id, out Entry entry) || entry.Mesh != mesh)
             {
@@ -168,9 +178,9 @@ namespace BlenderUnityLive.Editor
             entry.LastUse = EditorApplication.timeSinceStartup;
             // These are O(1) properties. Normal/UV/index-only edits without a
             // dirty notification are covered by the independent periodic sweep.
-            if (entry.Immediate || entry.Record == null || (!entry.Scheduled && (entry.VertexCount != mesh.vertexCount || entry.SubmeshCount != mesh.subMeshCount ||
-                entry.DirtyCount != EditorUtility.GetDirtyCount(mesh) || !entry.Bounds.Equals(mesh.bounds))))
-                Verify(entry);
+            if (entry.Immediate || entry.Scheduled || entry.Record == null || entry.VertexCount != mesh.vertexCount || entry.SubmeshCount != mesh.subMeshCount ||
+                entry.DirtyCount != EditorUtility.GetDirtyCount(mesh) || !entry.Bounds.Equals(mesh.bounds))
+                Verify(entry, objectName);
             if (entry.Error != null) throw new InvalidOperationException(entry.Error);
             signature = entry.Signature;
             return entry.Record;
@@ -221,27 +231,31 @@ namespace BlenderUnityLive.Editor
             // cannot prove that the current normals are what the importer would generate.
             if (mesh.vertexCount != 0 && (record.normals == null || record.normals.Length == 0)) return false;
 
-            vertices.Clear();
-            mesh.GetVertices(vertices);
-            if (!Equal(record.vertices, vertices)) return false;
-            normals.Clear();
-            mesh.GetNormals(normals);
-            if (!Equal(record.normals ?? Array.Empty<float>(), normals)) return false;
-            uv.Clear();
-            mesh.GetUVs(0, uv);
-            if (!Equal(record.uv ?? Array.Empty<float>(), uv)) return false;
-            for (int i = 0; i < mesh.subMeshCount; i++)
+            try
             {
-                if (mesh.GetTopology(i) != MeshTopology.Triangles) return false;
-                triangles.Clear();
-                mesh.GetTriangles(triangles, i);
-                if (!Equal(record.submeshes[i].triangles, triangles)) return false;
-            }
+                vertices.Clear();
+                mesh.GetVertices(vertices);
+                if (!Equal(record.vertices, vertices)) return false;
+                normals.Clear();
+                mesh.GetNormals(normals);
+                if (!Equal(record.normals ?? Array.Empty<float>(), normals)) return false;
+                uv.Clear();
+                mesh.GetUVs(0, uv);
+                if (!Equal(record.uv ?? Array.Empty<float>(), uv)) return false;
+                for (int i = 0; i < mesh.subMeshCount; i++)
+                {
+                    if (mesh.GetTopology(i) != MeshTopology.Triangles) return false;
+                    triangles.Clear();
+                    mesh.GetTriangles(triangles, i);
+                    if (!Equal(record.submeshes[i].triangles, triangles)) return false;
+                }
 
-            // Refresh the export baseline immediately, including after an opaque
-            // scripted edit restored the source data before this comparison.
-            Prime(mesh, record, false);
-            return true;
+                // Refresh the export baseline immediately, including after an opaque
+                // scripted edit restored the source data before this comparison.
+                Prime(mesh, record, false);
+                return true;
+            }
+            finally { TrimScratch(); }
         }
 
         // Stable across cache eviction/rebuild. This only runs when publishing a
@@ -287,45 +301,73 @@ namespace BlenderUnityLive.Editor
             if (entry.LastUse == 0) entry.LastUse = EditorApplication.timeSinceStartup;
         }
 
-        static void Verify(Entry entry)
+        static void WarnOnce(Entry entry, string message)
+        {
+            if (entry.Warned) return;
+            entry.Warned = true;
+            UnityEngine.Debug.LogWarning(message, entry.Mesh);
+        }
+
+        static void Verify(Entry entry, string objectName = null)
         {
             Mesh mesh = entry.Mesh;
             if (mesh == null) return;
-            if (!mesh.isReadable) throw new InvalidOperationException("Maillage illisible : " + mesh.name + ". Activer Read/Write.");
-            vertices.Clear(); normals.Clear(); uv.Clear();
-            mesh.GetVertices(vertices); mesh.GetNormals(normals); mesh.GetUVs(0, uv);
-            MeshRecord previous = entry.Record;
-            bool verticesChanged = previous == null || !Equal(previous.vertices, vertices);
-            bool normalsChanged = previous == null || !Equal(previous.normals, normals);
-            bool uvChanged = previous == null || !Equal(previous.uv, uv);
-            SubmeshRecord[] subs = null;
-            int count = mesh.subMeshCount;
-            if (previous == null || previous.submeshes.Length != count) subs = new SubmeshRecord[count];
-            for (int i = 0; i < count; i++)
+            if (!mesh.isReadable)
             {
-                if (mesh.GetTopology(i) != MeshTopology.Triangles) throw new InvalidOperationException("Seuls les sous-maillages triangulés sont liés : " + mesh.name);
-                triangles.Clear(); mesh.GetTriangles(triangles, i);
-                bool changed = previous == null || i >= previous.submeshes.Length || !Equal(previous.submeshes[i].triangles, triangles);
-                if (changed)
+                string label = string.IsNullOrEmpty(objectName) ? mesh.name : objectName;
+                WarnOnce(entry, "Blender Unity Live : maillage « " + label + " » illisible (Read/Write désactivé). Exporté comme maillage vide.");
+                entry.Record = Empty;
+                entry.Signature = "empty-mesh";
+                entry.Error = null;
+                Stamp(entry);
+                return;
+            }
+            try
+            {
+                vertices.Clear(); normals.Clear(); uv.Clear();
+                mesh.GetVertices(vertices); mesh.GetNormals(normals); mesh.GetUVs(0, uv);
+                MeshRecord previous = entry.Record;
+                bool verticesChanged = previous == null || !Equal(previous.vertices, vertices);
+                bool normalsChanged = previous == null || !Equal(previous.normals, normals);
+                bool uvChanged = previous == null || !Equal(previous.uv, uv);
+                SubmeshRecord[] subs = null;
+                int count = mesh.subMeshCount;
+                if (previous == null || previous.submeshes.Length != count) subs = new SubmeshRecord[count];
+                for (int i = 0; i < count; i++)
                 {
-                    if (subs == null) { subs = new SubmeshRecord[count]; Array.Copy(previous.submeshes, subs, count); }
-                    subs[i] = new SubmeshRecord { triangles = triangles.ToArray() };
+                    if (mesh.GetTopology(i) != MeshTopology.Triangles)
+                    {
+                        WarnOnce(entry, "Blender Unity Live : seuls les sous-maillages triangulés sont liés (« " + mesh.name + " »). Exporté comme maillage vide.");
+                        entry.Record = Empty;
+                        entry.Signature = "empty-mesh";
+                        entry.Error = null;
+                        Stamp(entry);
+                        return;
+                    }
+                    triangles.Clear(); mesh.GetTriangles(triangles, i);
+                    bool changed = previous == null || i >= previous.submeshes.Length || !Equal(previous.submeshes[i].triangles, triangles);
+                    if (changed)
+                    {
+                        if (subs == null) { subs = new SubmeshRecord[count]; Array.Copy(previous.submeshes, subs, count); }
+                        subs[i] = new SubmeshRecord { triangles = triangles.ToArray() };
+                    }
+                    else if (subs != null) subs[i] = previous.submeshes[i];
                 }
-                else if (subs != null) subs[i] = previous.submeshes[i];
-            }
-            if (verticesChanged || normalsChanged || uvChanged || subs != null)
-            {
-                entry.Record = new MeshRecord
+                if (verticesChanged || normalsChanged || uvChanged || subs != null)
                 {
-                    vertices = verticesChanged ? Flatten(vertices) : previous.vertices,
-                    normals = normalsChanged ? Flatten(normals) : previous.normals,
-                    uv = uvChanged ? Flatten(uv) : previous.uv,
-                    submeshes = subs ?? previous.submeshes
-                };
-                entry.Signature = Fingerprint(entry.Record);
+                    entry.Record = new MeshRecord
+                    {
+                        vertices = verticesChanged ? Flatten(vertices) : previous.vertices,
+                        normals = normalsChanged ? Flatten(normals) : previous.normals,
+                        uv = uvChanged ? Flatten(uv) : previous.uv,
+                        submeshes = subs ?? previous.submeshes
+                    };
+                    entry.Signature = Fingerprint(entry.Record);
+                }
+                entry.Error = null;
+                Stamp(entry);
             }
-            entry.Error = null;
-            Stamp(entry);
+            finally { TrimScratch(); }
         }
 
         static bool Equal(float[] values, List<Vector3> vectors)
@@ -350,16 +392,17 @@ namespace BlenderUnityLive.Editor
             for (int i = 0; i < indices.Count; i++) if (values[i] != indices[i]) return false;
             return true;
         }
+        static float SanitizeFloat(float value) => float.IsNaN(value) || float.IsInfinity(value) ? 0f : value;
         static float[] Flatten(List<Vector3> vectors)
         {
             var result = new float[vectors.Count * 3];
-            for (int i = 0; i < vectors.Count; i++) { Vector3 v = vectors[i]; result[i * 3] = v.x; result[i * 3 + 1] = v.y; result[i * 3 + 2] = v.z; }
+            for (int i = 0; i < vectors.Count; i++) { Vector3 v = vectors[i]; result[i * 3] = SanitizeFloat(v.x); result[i * 3 + 1] = SanitizeFloat(v.y); result[i * 3 + 2] = SanitizeFloat(v.z); }
             return result;
         }
         static float[] Flatten(List<Vector2> vectors)
         {
             var result = new float[vectors.Count * 2];
-            for (int i = 0; i < vectors.Count; i++) { Vector2 v = vectors[i]; result[i * 2] = v.x; result[i * 2 + 1] = v.y; }
+            for (int i = 0; i < vectors.Count; i++) { Vector2 v = vectors[i]; result[i * 2] = SanitizeFloat(v.x); result[i * 2 + 1] = SanitizeFloat(v.y); }
             return result;
         }
 
@@ -379,6 +422,15 @@ namespace BlenderUnityLive.Editor
             if (now >= nextPrune)
             {
                 nextPrune = now + 2;
+                if (SuppressedImportPaths.Count > 0)
+                {
+                    List<string> expired = null;
+                    foreach (var pair in SuppressedImportPaths)
+                        if (now > pair.Value) (expired ??= new List<string>()).Add(pair.Key);
+                    if (expired != null)
+                        foreach (string path in expired)
+                            SuppressedImportPaths.Remove(path);
+                }
                 for (int i = Ring.Count - 1; i >= 0; i--)
                 {
                     Entry entry = Ring[i];

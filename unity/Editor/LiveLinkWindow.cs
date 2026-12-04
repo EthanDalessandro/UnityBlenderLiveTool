@@ -12,6 +12,8 @@ namespace BlenderUnityLive.Editor
         bool showNetworkSettings;
         string actionError;
         string actionNotice;
+        int cachedScopeCount;
+        double nextScopeCountAt;
 
         [MenuItem("Tools/Blender Unity Live")]
         public static void Open() => GetWindow<LiveLinkWindow>("Blender Unity Live");
@@ -35,6 +37,7 @@ namespace BlenderUnityLive.Editor
         {
             actionError = "";
             actionNotice = "";
+            nextScopeCountAt = 0;
             EditorApplication.delayCall += Repaint;
         }
         double nextRepaint;
@@ -182,20 +185,34 @@ namespace BlenderUnityLive.Editor
                             "Vide : synchronise toute la racine liée. Objet 3D : synchronise l'objet (et ses enfants). Groupe vide : synchronise ses enfants."),
                         currentScope, typeof(Transform), true);
                     if (chosenScope != currentScope)
+                    {
                         RunAction(() => LiveLinkService.SetSyncScope(chosenScope));
+                        nextScopeCountAt = 0;
+                    }
                     using (new EditorGUI.DisabledScope(Selection.activeTransform == null))
                     {
                         if (GUILayout.Button("Prendre sélection", GUILayout.Width(112)))
+                        {
                             RunAction(() => LiveLinkService.SetSyncScope(Selection.activeTransform));
+                            nextScopeCountAt = 0;
+                        }
                     }
                     using (new EditorGUI.DisabledScope(currentScope == null))
                     {
                         if (GUILayout.Button("Tout", GUILayout.Width(42)))
+                        {
                             RunAction(() => LiveLinkService.SetSyncScope(null));
+                            nextScopeCountAt = 0;
+                        }
                     }
                     EditorGUILayout.EndHorizontal();
 
-                    int scopeCount = LiveLinkService.ScopeObjectCount;
+                    if (Event.current.type == EventType.Layout && EditorApplication.timeSinceStartup >= nextScopeCountAt)
+                    {
+                        cachedScopeCount = LiveLinkService.ScopeObjectCount;
+                        nextScopeCountAt = EditorApplication.timeSinceStartup + 0.5;
+                    }
+                    int scopeCount = cachedScopeCount;
                     string scopeSummary = currentScope == null
                         ? $"Périmètre : toute la racine liée ({scopeCount} objet(s))"
                         : LiveLinkService.IsScopeSingleObject
@@ -217,15 +234,21 @@ namespace BlenderUnityLive.Editor
                     if (GUILayout.Button("Envoyer Unity → Blender", GUILayout.Height(28)) &&
                         ConfirmPushMode("Envoyer Unity → Blender", out bool replaceBlender))
                     {
-                        try
+                        EditorApplication.delayCall += () =>
                         {
-                            int enabled = LiveLinkService.PushLinkToBlender(replaceBlender: replaceBlender);
-                            actionError = "";
-                            actionNotice = enabled > 0
-                                ? $"Envoi Unity → Blender lancé · Read/Write activé automatiquement sur {enabled} modèle(s)."
-                                : "";
-                        }
-                        catch (Exception ex) { actionError = ex.Message; actionNotice = ""; }
+                            if (this == null) return;
+                            try
+                            {
+                                int enabled = LiveLinkService.PushLinkToBlender(replaceBlender: replaceBlender);
+                                actionError = "";
+                                actionNotice = enabled > 0
+                                    ? $"Envoi Unity → Blender lancé · Read/Write activé automatiquement sur {enabled} modèle(s)."
+                                    : "";
+                            }
+                            catch (Exception ex) { actionError = ex.Message; actionNotice = ""; }
+                            nextScopeCountAt = 0;
+                            Repaint();
+                        };
                     }
                 }
                 EditorGUILayout.EndHorizontal();
@@ -257,13 +280,19 @@ namespace BlenderUnityLive.Editor
                 {
                     if (GUILayout.Button("Ajouter la sélection Unity au lien"))
                     {
-                        try
+                        EditorApplication.delayCall += () =>
                         {
-                            int enabled = LiveLinkService.AdoptSelection();
-                            actionError = "";
-                            actionNotice = enabled > 0 ? $"Sélection ajoutée au lien (Read/Write activé automatiquement sur {enabled} modèle(s))." : "";
-                        }
-                        catch (Exception ex) { actionError = ex.Message; actionNotice = ""; }
+                            if (this == null) return;
+                            try
+                            {
+                                int enabled = LiveLinkService.AdoptSelection();
+                                actionError = "";
+                                actionNotice = enabled > 0 ? $"Sélection ajoutée au lien (Read/Write activé automatiquement sur {enabled} modèle(s))." : "";
+                            }
+                            catch (Exception ex) { actionError = ex.Message; actionNotice = ""; }
+                            nextScopeCountAt = 0;
+                            Repaint();
+                        };
                     }
                 }
             }
@@ -275,8 +304,13 @@ namespace BlenderUnityLive.Editor
             {
                 if (GUILayout.Button("Nettoyer les données inutilisées"))
                 {
-                    try { actionNotice = LiveLinkAssetStore.RunInteractiveCleanup(); actionError = ""; }
-                    catch (Exception ex) { actionError = ex.Message; actionNotice = ""; }
+                    EditorApplication.delayCall += () =>
+                    {
+                        if (this == null) return;
+                        try { actionNotice = LiveLinkAssetStore.RunInteractiveCleanup(); actionError = ""; }
+                        catch (Exception ex) { actionError = ex.Message; actionNotice = ""; }
+                        Repaint();
+                    };
                 }
             }
             if (!string.IsNullOrEmpty(LiveLinkService.LastError)) EditorGUILayout.HelpBox(LiveLinkService.LastError, MessageType.Error);

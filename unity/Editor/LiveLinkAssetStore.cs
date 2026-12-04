@@ -214,17 +214,21 @@ namespace BlenderUnityLive.Editor
             if (unused.Count == 0 || HasDirectExternalReference(handle.AssetPath)) return 0;
 
             foreach (Object sub in unused)
-            {
-                if (sub is Mesh && handle.Meshes.TryGetValue(sub.name, out Mesh cachedMesh) && cachedMesh == sub)
-                    handle.Meshes.Remove(sub.name);
-                else if (sub is Material && handle.Materials.TryGetValue(sub.name, out Material cachedMat) && cachedMat == sub)
-                    handle.Materials.Remove(sub.name);
-
-                AssetDatabase.RemoveObjectFromAsset(sub);
-                Object.DestroyImmediate(sub, allowDestroyingAssets: true);
-            }
+                RemoveSubAsset(handle, sub);
             MarkDirty(handle);
             return unused.Count;
+        }
+
+        internal static void RemoveSubAsset(ContainerHandle handle, Object sub)
+        {
+            if (handle == null || sub == null) return;
+            if (sub is Mesh && handle.Meshes.TryGetValue(sub.name, out Mesh cachedMesh) && cachedMesh == sub)
+                handle.Meshes.Remove(sub.name);
+            else if (sub is Material && handle.Materials.TryGetValue(sub.name, out Material cachedMat) && cachedMat == sub)
+                handle.Materials.Remove(sub.name);
+
+            AssetDatabase.RemoveObjectFromAsset(sub);
+            Object.DestroyImmediate(sub, allowDestroyingAssets: true);
         }
 
         internal static string RunInteractiveCleanup()
@@ -241,7 +245,7 @@ namespace BlenderUnityLive.Editor
             {
                 if (!Guid.TryParse(root.linkId, out _)) continue;
                 ContainerHandle handle = FindExistingContainer(ContainerId(root));
-                if (handle == null) continue;
+                if (handle == null || HasDirectExternalReference(handle.AssetPath)) continue;
                 foreach (Object sub in AssetDatabase.LoadAllAssetsAtPath(handle.AssetPath))
                 {
                     if (sub != null && sub != handle.MainAsset && (sub is Mesh || sub is Material) && !usedInScenes.Contains(sub))
