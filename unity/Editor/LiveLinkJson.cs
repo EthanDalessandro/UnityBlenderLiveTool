@@ -80,6 +80,7 @@ namespace BlenderUnityLive.Editor
             if (message.sceneName != null) { b.Append(",\"sceneName\":"); String(b, message.sceneName); }
             if (message.status != null) { b.Append(",\"status\":"); String(b, message.status); }
             if (message.resume) b.Append(",\"resume\":true");
+            if (message.modal) b.Append(",\"modal\":true");
             if (message.sequence != 0) b.Append(",\"sequence\":").Append(message.sequence);
             if (message.received != 0) b.Append(",\"received\":").Append(message.received);
             if (message.type == "sync")

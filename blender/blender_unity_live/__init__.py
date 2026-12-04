@@ -45,6 +45,14 @@ _bridge = None
 _paused = False
 _keymaps = []
 _transform_fields = {"position", "rotation", "scale"}
+_NAV_MODAL_PREFIXES = (
+    "VIEW3D_OT_",
+    "SCREEN_OT_",
+    "WM_OT_",
+    "OUTLINER_OT_",
+    "ED_OT_",
+    "BUL_OT_",
+)
 MAX_PREVIEW_TRANSFORMS = 128
 PREVIEW_SYNC_WINDOW = 6
 
@@ -70,6 +78,18 @@ _dirty_objects = set()
 _dirty_data = set()
 _all_geometry_dirty = True
 _applying = False
+
+
+def _has_scene_modal_operator():
+    wm = getattr(bpy.context, "window_manager", None)
+    if wm is None:
+        return False
+    for window in wm.windows:
+        for op in getattr(window, "modal_operators", ()):
+            ident = getattr(op, "bl_idname", "")
+            if ident and not ident.startswith(_NAV_MODAL_PREFIXES):
+                return True
+    return False
 
 
 def _uid(obj, seen):
@@ -244,7 +264,7 @@ def _material_record(material):
             color = list(node.inputs["Base Color"].default_value)
             metallic = node.inputs["Metallic"].default_value
             roughness = node.inputs["Roughness"].default_value
-    return {"name": material.name if material else "Material",
+    return {"name": (material.get("bul_source_name") or material.name) if material else "Material",
             "color": _rounded(color), "metallic": round(_finite(metallic), 6),
             "roughness": round(_finite(roughness, .5), 6)}
 
@@ -259,7 +279,7 @@ def _mesh_record(obj, depsgraph, unit):
         mesh.calc_loop_triangles()
         loop_count = len(mesh.loops)
         tri_count = len(mesh.loop_triangles)
-        slot_count = max(1, len(mesh.materials))
+        slot_count = max(1, len(mesh.materials), len(obj.material_slots))
         if loop_count == 0 or tri_count == 0:
             empty_u = np.empty(0, dtype="<u4")
             return {"vertices": empty_f, "normals": empty_f, "uv": empty_f,
@@ -310,9 +330,9 @@ def _mesh_record(obj, depsgraph, unit):
         if slot_count == 1:
             submeshes = [{"triangles": remapped_tris.ravel()}]
         else:
-            mat_indices = np.empty(tri_count, dtype="<u4")
+            mat_indices = np.empty(tri_count, dtype=np.int32)
             mesh.loop_triangles.foreach_get("material_index", mat_indices)
-            clamped = np.minimum(mat_indices, slot_count - 1)
+            clamped = np.clip(mat_indices, 0, slot_count - 1)
             order = np.argsort(clamped, kind="stable")
             sorted_tris = np.ascontiguousarray(remapped_tris[order], dtype="<u4").ravel()
             counts = np.bincount(clamped, minlength=slot_count)
@@ -434,6 +454,7 @@ class Bridge:
         self.next_redraw = 0
         self.preview_dirty = False
         self.latest_preview = None
+        self.modal_active = False
 
     @property
     def scene(self):
@@ -480,6 +501,7 @@ class Bridge:
         self.active_viewport_ptr = 0
         self.latest_preview = None
         self.transform_updates.clear()
+        self.modal_active = False
         if preview.scene_uid == self.scene_uid:
             preview.clear()
         self.connecting = False
@@ -857,9 +879,10 @@ class Bridge:
         geometry_allowed = self.full or now >= self.next_geometry
         changed, deleted = self.collect(force=self.full, geometry_allowed=geometry_allowed)
         self.transform_updates.clear()
-        if changed or deleted or self.full:
+        modal = _has_scene_modal_operator()
+        if changed or deleted or self.full or (self.modal_active and not modal):
             message = self.envelope("sync")
-            message.update(full=self.full, objects=changed, deleted=deleted)
+            message.update(full=self.full, objects=changed, deleted=deleted, modal=modal)
             try:
                 self.queue_sync(message)
             except Exception:
@@ -867,6 +890,7 @@ class Bridge:
                 self.baseline, self.geometry, self.materials = previous
                 _all_geometry_dirty = True
                 raise
+            self.modal_active = modal
             self.ui_dirty = True
             self.full = False
         if geometry_allowed:
@@ -912,8 +936,10 @@ class Bridge:
             changed.append(dict(transform, id=ident, name=previous["name"], kind=previous["kind"],
                                 parentId=previous["parentId"], visible=previous["visible"], fields=fields))
         if changed:
-            self.queue_sync(dict(self.envelope("sync"), full=False, objects=changed, deleted=[]))
+            modal = _has_scene_modal_operator()
+            self.queue_sync(dict(self.envelope("sync"), full=False, objects=changed, deleted=[], modal=modal))
             self.baseline.update(baseline)
+            self.modal_active = modal
 
     def _active_view_3d(self, scene):
         wm = getattr(bpy.context, "window_manager", None)
@@ -1251,6 +1277,8 @@ class Bridge:
                     _apply_payload(obj, record, unit)
                     if obj is not previous_obj or record.get("mesh") is not None:
                         _dirty_objects.add(obj.as_pointer())
+                    if previous_obj is None and record["kind"] == "MESH" and record.get("mesh") is None:
+                        changed_fields.setdefault(ident, set()).add("mesh")
             identity = Matrix.Identity(4)
             for record in records:
                 obj = by_id[record["id"]]
@@ -1420,6 +1448,11 @@ def _apply_payload(obj, record, unit):
         for index, material in enumerate(record["materials"]):
             key = "BUL_" + record["id"] + "_" + str(index)
             mat = bpy.data.materials.get(key) or bpy.data.materials.new(key)
+            source_name = material.get("name")
+            if source_name:
+                mat["bul_source_name"] = str(source_name)
+            elif "bul_source_name" in mat:
+                del mat["bul_source_name"]
             mat.diffuse_color = tuple(max(0, min(1, v)) for v in material["color"])
             mat.metallic = max(0, min(1, material.get("metallic", 0)))
             mat.roughness = max(0, min(1, material.get("roughness", .5)))

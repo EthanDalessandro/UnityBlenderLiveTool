@@ -21,6 +21,8 @@ namespace BlenderUnityLive.Editor
 
         static readonly HashSet<string> ReferenceExtensions = new HashSet<string>(DependencyExtensions, StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, ContainerHandle> Handles = new Dictionary<string, ContainerHandle>(StringComparer.Ordinal);
+        const string ExportFolder = "Assets/BlenderUnityLiveExports";
+        static Dictionary<string, Material> projectMaterials;
 
         internal sealed class ContainerHandle
         {
@@ -29,15 +31,57 @@ namespace BlenderUnityLive.Editor
             internal LiveLinkAssetContainer MainAsset;
             internal readonly Dictionary<string, Mesh> Meshes = new Dictionary<string, Mesh>(StringComparer.Ordinal);
             internal readonly Dictionary<string, Material> Materials = new Dictionary<string, Material>(StringComparer.Ordinal);
+            internal readonly HashSet<Object> SessionProtected = new HashSet<Object>();
             internal bool Dirty;
         }
 
         static LiveLinkAssetStore()
         {
             AssemblyReloadEvents.beforeAssemblyReload += ClearCache;
+            EditorApplication.projectChanged += ClearProjectMaterialCache;
         }
 
-        internal static void ClearCache() => Handles.Clear();
+        internal static void ClearCache()
+        {
+            Handles.Clear();
+            projectMaterials = null;
+        }
+
+        static void ClearProjectMaterialCache() => projectMaterials = null;
+
+        internal static Material FindProjectMaterialByName(string materialName)
+        {
+            if (string.IsNullOrWhiteSpace(materialName) || materialName == "Material" ||
+                materialName.StartsWith("BUL_", StringComparison.Ordinal))
+                return null;
+
+            if (projectMaterials == null)
+            {
+                projectMaterials = new Dictionary<string, Material>(StringComparer.Ordinal);
+                string dataPrefix = LiveLinkCodec.DataFolder + "/";
+                string exportPrefix = ExportFolder + "/";
+                foreach (string guid in AssetDatabase.FindAssets("t:Material", new[] { "Assets" }))
+                {
+                    string path = AssetDatabase.GUIDToAssetPath(guid);
+                    if (string.IsNullOrEmpty(path) ||
+                        path.StartsWith(dataPrefix, StringComparison.OrdinalIgnoreCase) ||
+                        path.StartsWith(exportPrefix, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    string name = Path.GetFileNameWithoutExtension(path);
+                    if (string.IsNullOrEmpty(name) || name == "Material" || name.StartsWith("BUL_", StringComparison.Ordinal))
+                        continue;
+                    if (projectMaterials.ContainsKey(name))
+                    {
+                        projectMaterials[name] = null;
+                        continue;
+                    }
+                    Material mat = AssetDatabase.LoadAssetAtPath<Material>(path);
+                    if (mat != null) projectMaterials[name] = mat;
+                }
+            }
+
+            return projectMaterials.TryGetValue(materialName, out Material found) && found != null ? found : null;
+        }
 
         internal static string ContainerId(LiveLinkRoot root) =>
             Guid.TryParse(root.prefabContainerId, out _) ? root.prefabContainerId : root.linkId;
@@ -117,9 +161,27 @@ namespace BlenderUnityLive.Editor
                     AssetPath = path,
                     MainAsset = main
                 };
+                var indexed = new HashSet<Object>();
+                if (main.entries != null)
+                {
+                    foreach (var entry in main.entries)
+                    {
+                        if (string.IsNullOrEmpty(entry.key) || entry.asset == null) continue;
+                        if (entry.asset is Mesh m && !handle.Meshes.ContainsKey(entry.key))
+                        {
+                            handle.Meshes.Add(entry.key, m);
+                            indexed.Add(m);
+                        }
+                        else if (entry.asset is Material mat && !handle.Materials.ContainsKey(entry.key))
+                        {
+                            handle.Materials.Add(entry.key, mat);
+                            indexed.Add(mat);
+                        }
+                    }
+                }
                 foreach (Object sub in AssetDatabase.LoadAllAssetsAtPath(path))
                 {
-                    if (sub == null || sub == main) continue;
+                    if (sub == null || sub == main || indexed.Contains(sub)) continue;
                     if (sub is Mesh mesh && !handle.Meshes.ContainsKey(mesh.name))
                         handle.Meshes.Add(mesh.name, mesh);
                     else if (sub is Material material && !handle.Materials.ContainsKey(material.name))
@@ -153,20 +215,68 @@ namespace BlenderUnityLive.Editor
             return null;
         }
 
-        internal static void AddMesh(ContainerHandle handle, Mesh mesh, Action beginAssetBatch)
+        internal static void AddMesh(ContainerHandle handle, string key, Mesh mesh, Action beginAssetBatch)
         {
             beginAssetBatch?.Invoke();
             AssetDatabase.AddObjectToAsset(mesh, handle.MainAsset);
-            handle.Meshes[mesh.name] = mesh;
+            handle.Meshes[key] = mesh;
+            SetContainerEntry(handle.MainAsset, key, mesh);
+            handle.SessionProtected.Add(mesh);
             MarkDirty(handle, mesh);
         }
 
-        internal static void AddMaterial(ContainerHandle handle, Material material, Action beginAssetBatch)
+        internal static void AddMaterial(ContainerHandle handle, string key, Material material, Action beginAssetBatch)
         {
             beginAssetBatch?.Invoke();
             AssetDatabase.AddObjectToAsset(material, handle.MainAsset);
-            handle.Materials[material.name] = material;
+            handle.Materials[key] = material;
+            SetContainerEntry(handle.MainAsset, key, material);
+            handle.SessionProtected.Add(material);
             MarkDirty(handle, material);
+        }
+
+        static void SetContainerEntry(LiveLinkAssetContainer container, string key, Object asset)
+        {
+            if (container == null || string.IsNullOrEmpty(key) || asset == null) return;
+            container.entries ??= new List<LiveLinkAssetContainer.AssetEntry>();
+            for (int i = container.entries.Count - 1; i >= 0; i--)
+            {
+                var entry = container.entries[i];
+                if (entry.asset == null || entry.key == key || entry.asset == asset)
+                    container.entries.RemoveAt(i);
+            }
+            container.entries.Add(new LiveLinkAssetContainer.AssetEntry { key = key, asset = asset });
+        }
+
+        internal static void ProtectUsedSubAssets(LiveLinkRoot root)
+        {
+            if (root == null || !Guid.TryParse(root.linkId, out _)) return;
+            ContainerHandle handle = FindExistingContainer(ContainerId(root));
+            if (handle == null || handle.MainAsset == null) return;
+            var used = new HashSet<Object>();
+            CollectUsedAssetsInHierarchy(root.gameObject, used);
+            if (root.syncScope != null && !root.syncScope.IsChildOf(root.transform))
+                CollectUsedAssetsInHierarchy(root.syncScope.gameObject, used);
+            foreach (Object obj in used)
+            {
+                if ((obj is Mesh || obj is Material) && string.Equals(AssetDatabase.GetAssetPath(obj), handle.AssetPath, StringComparison.OrdinalIgnoreCase))
+                    handle.SessionProtected.Add(obj);
+            }
+        }
+
+        internal static void ClearSessionProtection(LiveLinkRoot root)
+        {
+            if (root == null) return;
+            if (Guid.TryParse(ContainerId(root), out Guid parsed) && Handles.TryGetValue(parsed.ToString("N"), out ContainerHandle handle))
+                handle.SessionProtected.Clear();
+        }
+
+        internal static void ClearSessionProtection(Scene scene)
+        {
+            if (!scene.IsValid()) return;
+            foreach (GameObject go in scene.GetRootGameObjects())
+                foreach (LiveLinkRoot root in go.GetComponentsInChildren<LiveLinkRoot>(true))
+                    if (!PrefabUtility.IsPartOfPrefabInstance(root)) ClearSessionProtection(root);
         }
 
         internal static void MarkDirty(ContainerHandle handle, Object subAsset = null)
@@ -188,7 +298,7 @@ namespace BlenderUnityLive.Editor
             }
         }
 
-        internal static int PruneUnusedSubAssets(LiveLinkRoot root, GameObject savedPrefab = null)
+        internal static int PruneUnusedSubAssets(LiveLinkRoot root, GameObject savedPrefab = null, bool ignoreSessionProtection = false)
         {
             if (root == null || EditorApplication.isPlayingOrWillChangePlaymode || EditorApplication.isCompiling ||
                 !Guid.TryParse(root.linkId, out _))
@@ -211,6 +321,8 @@ namespace BlenderUnityLive.Editor
             // A deferred post-save pass must protect references in both the edited stage and the saved asset.
             if (savedPrefab != null) CollectUsedAssetsInHierarchy(savedPrefab, used, includeSerializedReferences: true);
             unused.RemoveAll(used.Contains);
+            if (!ignoreSessionProtection && handle.SessionProtected.Count > 0)
+                unused.RemoveAll(handle.SessionProtected.Contains);
             if (unused.Count == 0 || HasDirectExternalReference(handle.AssetPath)) return 0;
 
             foreach (Object sub in unused)
@@ -222,10 +334,23 @@ namespace BlenderUnityLive.Editor
         internal static void RemoveSubAsset(ContainerHandle handle, Object sub)
         {
             if (handle == null || sub == null) return;
-            if (sub is Mesh && handle.Meshes.TryGetValue(sub.name, out Mesh cachedMesh) && cachedMesh == sub)
-                handle.Meshes.Remove(sub.name);
-            else if (sub is Material && handle.Materials.TryGetValue(sub.name, out Material cachedMat) && cachedMat == sub)
-                handle.Materials.Remove(sub.name);
+            handle.SessionProtected.Remove(sub);
+            if (sub is Mesh)
+            {
+                string keyToRemove = null;
+                foreach (var pair in handle.Meshes)
+                    if (pair.Value == sub) { keyToRemove = pair.Key; break; }
+                if (keyToRemove != null) handle.Meshes.Remove(keyToRemove);
+            }
+            else if (sub is Material)
+            {
+                string keyToRemove = null;
+                foreach (var pair in handle.Materials)
+                    if (pair.Value == sub) { keyToRemove = pair.Key; break; }
+                if (keyToRemove != null) handle.Materials.Remove(keyToRemove);
+            }
+            if (handle.MainAsset != null && handle.MainAsset.entries != null)
+                handle.MainAsset.entries.RemoveAll(entry => entry.asset == sub || entry.asset == null);
 
             AssetDatabase.RemoveObjectFromAsset(sub);
             Object.DestroyImmediate(sub, allowDestroyingAssets: true);
@@ -304,7 +429,7 @@ namespace BlenderUnityLive.Editor
 
             int prunedCount = 0;
             foreach (LiveLinkRoot root in loadedRoots)
-                if (!root.gameObject.scene.isDirty) prunedCount += PruneUnusedSubAssets(root);
+                if (!root.gameObject.scene.isDirty) prunedCount += PruneUnusedSubAssets(root, ignoreSessionProtection: true);
             SaveDirty();
 
             HashSet<string> liveContainers = CollectActiveContainerPaths(loadedRoots);
@@ -516,7 +641,7 @@ namespace BlenderUnityLive.Editor
                 Mesh copy = Object.Instantiate(sourceMesh);
                 copy.name = sourceMesh.name;
                 copy.hideFlags = HideFlags.None;
-                AddMesh(handle, copy, null);
+                AddMesh(handle, sourceMesh.name, copy, null);
                 map.Add(source, copy);
                 return copy as T;
             }
@@ -531,7 +656,7 @@ namespace BlenderUnityLive.Editor
                 Material copy = Object.Instantiate(sourceMat);
                 copy.name = sourceMat.name;
                 copy.hideFlags = HideFlags.None;
-                AddMaterial(handle, copy, null);
+                AddMaterial(handle, sourceMat.name, copy, null);
                 map.Add(source, copy);
                 return copy as T;
             }

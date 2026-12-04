@@ -64,6 +64,12 @@ namespace BlenderUnityLive.Editor
         static bool wantsRunning;
         static int port = 9876;
         static float interval = .1f;
+        static int activeGestureGroup = -1;
+        static double lastGestureTick;
+        static bool gestureModalActive;
+        static readonly HashSet<UnityEngine.Object> gestureRecordedUndo = new HashSet<UnityEngine.Object>();
+        static readonly Dictionary<Transform, (Vector3 pos, Quaternion rot, Vector3 scale)> gestureStartTransforms =
+            new Dictionary<Transform, (Vector3, Quaternion, Vector3)>();
 
         [Serializable]
         sealed class ReloadHistory
@@ -173,6 +179,7 @@ namespace BlenderUnityLive.Editor
 
         static void ResetContextForTargetChange()
         {
+            FinalizeGesture();
             savedPrefabToClean = null;
             pendingImmediatePreview = false;
             StopTransport();
@@ -203,12 +210,14 @@ namespace BlenderUnityLive.Editor
             EditorApplication.playModeStateChanged += PlayModeChanged;
             EditorSceneManager.activeSceneChangedInEditMode += ActiveSceneChanged;
             EditorSceneManager.sceneSaved += OnSceneSaved;
+            EditorSceneManager.sceneClosed += OnSceneClosed;
             PrefabStage.prefabStageOpened += OnPrefabStageOpened;
             PrefabStage.prefabStageClosing += OnPrefabStageClosing;
             PrefabStage.prefabSaving += OnPrefabSaving;
             PrefabStage.prefabSaved += OnPrefabSaved;
             EditorApplication.delayCall += () =>
             {
+                ProtectOpenTargets();
                 if (transport == null && wantsRunning && !EditorApplication.isPlayingOrWillChangePlaymode && CanListenInCurrentContext()) Listen();
             };
         }
@@ -266,6 +275,7 @@ namespace BlenderUnityLive.Editor
                 if (!ValidPrefabTransform(stage)) throw new InvalidOperationException("La racine de l'asset prefab doit avoir position 0, rotation 0 et échelle 1.");
                 if (Root != prefabRoot) BindPrefabIdentity(stage, prefabRoot);
                 Root = prefabRoot;
+                LiveLinkAssetStore.ProtectUsedSubAssets(Root);
                 return Root;
             }
 
@@ -280,6 +290,7 @@ namespace BlenderUnityLive.Editor
             {
                 Root = roots[0];
                 EnsureLinkId(Root, scene);
+                LiveLinkAssetStore.ProtectUsedSubAssets(Root);
                 return Root;
             }
             var rootObject = new GameObject("Blender Unity Live");
@@ -357,6 +368,7 @@ namespace BlenderUnityLive.Editor
 
         static void StopTransport()
         {
+            FinalizeGesture();
             pendingImmediatePreview = false;
             ResumePrefabAutoSave();
             LiveLinkPreview.Stop();
@@ -403,6 +415,7 @@ namespace BlenderUnityLive.Editor
         {
             ResetContextForTargetChange();
             if (HasSceneRoot()) suppressSceneAutoConnect = false;
+            ProtectOpenTargets();
             if (wantsRunning && !EditorApplication.isPlayingOrWillChangePlaymode && CanListenInCurrentContext()) Listen();
         }
 
@@ -487,15 +500,38 @@ namespace BlenderUnityLive.Editor
             if (pruned) LiveLinkCodec.SaveAssets();
         }
 
+        static void OnSceneClosed(Scene scene) => LiveLinkAssetStore.ClearSessionProtection(scene);
+
+        static void ProtectOpenTargets()
+        {
+            PrefabStage stage = PrefabStageUtility.GetCurrentPrefabStage();
+            if (stage != null)
+            {
+                LiveLinkRoot prefabRoot = GetPrefabRoot(stage);
+                if (prefabRoot != null) LiveLinkAssetStore.ProtectUsedSubAssets(prefabRoot);
+                return;
+            }
+            Scene scene = SceneManager.GetActiveScene();
+            if (!scene.IsValid() || !scene.isLoaded) return;
+            foreach (GameObject go in scene.GetRootGameObjects())
+                foreach (LiveLinkRoot root in go.GetComponentsInChildren<LiveLinkRoot>(true))
+                    if (!PrefabUtility.IsPartOfPrefabInstance(root)) LiveLinkAssetStore.ProtectUsedSubAssets(root);
+        }
+
         static void OnPrefabStageOpened(PrefabStage _)
         {
             ResetContextForTargetChange();
+            ProtectOpenTargets();
             if (wantsRunning && !EditorApplication.isPlayingOrWillChangePlaymode && CanListenInCurrentContext()) Listen();
         }
 
-        static void OnPrefabStageClosing(PrefabStage _)
+        static void OnPrefabStageClosing(PrefabStage stage)
         {
+            FinalizeGesture();
             RememberForReload();
+            if (Root != null) LiveLinkAssetStore.ClearSessionProtection(Root);
+            else if (stage?.prefabContentsRoot != null && stage.prefabContentsRoot.TryGetComponent<LiveLinkRoot>(out var stageRoot))
+                LiveLinkAssetStore.ClearSessionProtection(stageRoot);
             suppressSceneAutoConnect = true;
             ResetContextForTargetChange();
             EditorApplication.delayCall += ResumeAfterStageChange;
@@ -813,6 +849,8 @@ namespace BlenderUnityLive.Editor
                     AdvanceImport(now);
                     return;
                 }
+                if (activeGestureGroup >= 0 && now - lastGestureTick >= 0.4)
+                    FinalizeGesture();
                 int handled = 0;
                 while (handled++ < 16 && transport.TryRead(out var incoming))
                 {
@@ -916,7 +954,7 @@ namespace BlenderUnityLive.Editor
                             throw new ArgumentException("Attente d'une scène Blender complète.");
                         if (!message.full)
                         {
-                            if (LiveLinkPreview.IsEnabled)
+                            if (LiveLinkPreview.IsEnabled || prefab)
                                 markers = FindTransformMarkers(message, prefab);
                             transformOnly = markers != null;
                             markers ??= LiveLinkCodec.Discover(Root, registerMissing: !prefab);
@@ -970,7 +1008,11 @@ namespace BlenderUnityLive.Editor
                 bool activePrefab = hello && IsInPrefabMode;
                 bool failedPrefabCommit = import != null && activePrefab;
                 EndImport();
-                if (failedPrefabCommit) ResetHistory();
+                if (failedPrefabCommit)
+                {
+                    FinalizeGesture(forceRevert: true);
+                    ResetHistory();
+                }
                 else if (streaming != null)
                 {
                     streaming = null;
@@ -1013,7 +1055,19 @@ namespace BlenderUnityLive.Editor
                 return;
             }
 
-            import = new LiveLinkCodec.ApplyWork(Root, message, RememberRemoteChange, streaming, markers, transformOnly);
+            if (IsInPrefabMode && transformOnly && !message.full)
+            {
+                bool continueGesture = activeGestureGroup >= 0 && (message.modal || now - lastGestureTick < 0.4);
+                if (!continueGesture && activeGestureGroup >= 0) FinalizeGesture();
+                BeginOrContinueGesture(message.modal, now);
+                import = new LiveLinkCodec.ApplyWork(Root, message, RememberRemoteChange, streaming, markers, transformOnly,
+                    gestureRecordedUndo, RecordGestureStartTransform);
+            }
+            else
+            {
+                FinalizeGesture();
+                import = new LiveLinkCodec.ApplyWork(Root, message, RememberRemoteChange, streaming, markers, transformOnly);
+            }
             importingMessage = message;
             if (!message.full) PausePrefabAutoSave(now);
             if (message.full)
@@ -1365,7 +1419,9 @@ namespace BlenderUnityLive.Editor
             if (importingMessage.full && IsInPrefabMode) CommitSource();
             foreach (string id in importingMessage.deleted ?? Array.Empty<string>()) baseline.Remove(id);
             received = importingMessage.sequence;
+            bool endedModal = activeGestureGroup >= 0 && gestureModalActive && !importingMessage.modal;
             EndImport();
+            if (endedModal) FinalizeGesture();
             HasSnapshot = streaming == null;
             hasHistory = true;
             SendAck();
@@ -1393,6 +1449,64 @@ namespace BlenderUnityLive.Editor
                 nextSave = now + 2;
                 LiveLinkCodec.SaveAssets();
             }
+        }
+
+        static void BeginOrContinueGesture(bool modal, double now)
+        {
+            if (activeGestureGroup >= 0 && Undo.GetCurrentGroup() != activeGestureGroup)
+                FinalizeGesture();
+            if (activeGestureGroup < 0)
+            {
+                Undo.IncrementCurrentGroup();
+                activeGestureGroup = Undo.GetCurrentGroup();
+                Undo.SetCurrentGroupName("Synchroniser le prefab Blender");
+                gestureRecordedUndo.Clear();
+                gestureStartTransforms.Clear();
+            }
+            lastGestureTick = now;
+            gestureModalActive |= modal;
+        }
+
+        static void RecordGestureStartTransform(Transform t)
+        {
+            if (t != null && !gestureStartTransforms.ContainsKey(t))
+                gestureStartTransforms.Add(t, (t.localPosition, t.localRotation, t.localScale));
+        }
+
+        static void FinalizeGesture(bool forceRevert = false)
+        {
+            if (activeGestureGroup < 0) return;
+            int group = activeGestureGroup;
+            activeGestureGroup = -1;
+            gestureModalActive = false;
+            lastGestureTick = 0;
+            if (Undo.GetCurrentGroup() == group)
+            {
+                if (forceRevert || AllGestureTransformsMatchStart())
+                    Undo.RevertAllDownToGroup(group);
+                else
+                {
+                    Undo.CollapseUndoOperations(group);
+                    Undo.IncrementCurrentGroup();
+                }
+            }
+            gestureRecordedUndo.Clear();
+            gestureStartTransforms.Clear();
+        }
+
+        static bool AllGestureTransformsMatchStart()
+        {
+            foreach (var pair in gestureStartTransforms)
+            {
+                Transform t = pair.Key;
+                if (t == null) return false;
+                var start = pair.Value;
+                if (Vector3.Distance(t.localPosition, start.pos) > 1e-5f ||
+                    Quaternion.Angle(t.localRotation, start.rot) > 0.001f ||
+                    Vector3.Distance(t.localScale, start.scale) > 1e-5f)
+                    return false;
+            }
+            return true;
         }
 
         static void EndImport()

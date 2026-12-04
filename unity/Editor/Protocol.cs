@@ -34,6 +34,7 @@ namespace BlenderUnityLive.Editor
         public string sceneName;
         public string status;
         public bool resume;
+        public bool modal;
         public string resumeSession;
         public int sequence;
         public int received;
