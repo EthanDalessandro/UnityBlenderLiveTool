@@ -53,6 +53,8 @@ namespace BlenderUnityLive.Editor
         static double nextTick;
         static double nextValidate;
         static double nextSave;
+        static bool sceneDragHoverActive;
+        static double sceneDragHoverUntil;
         static double lastRemoteActivity;
         static bool pendingImmediatePreview;
         static LiveLinkRoot savedPrefabToClean;
@@ -187,6 +189,8 @@ namespace BlenderUnityLive.Editor
             Root = null;
             nextListen = 0;
             nextValidate = 0;
+            sceneDragHoverActive = false;
+            sceneDragHoverUntil = 0;
             awaitingDirection = false;
             pendingPushFromUnity = false;
             pendingPushReplace = true;
@@ -204,6 +208,7 @@ namespace BlenderUnityLive.Editor
             port = SessionState.GetInt(ResumeKey + ".Port", 9876);
             interval = SessionState.GetFloat(ResumeKey + ".Interval", .1f);
             EditorApplication.update += Tick;
+            SceneView.duringSceneGui += OnSceneGUI;
             EditorApplication.focusChanged += OnEditorFocusChanged;
             EditorApplication.quitting += Stop;
             AssemblyReloadEvents.beforeAssemblyReload += BeforeReload;
@@ -396,9 +401,29 @@ namespace BlenderUnityLive.Editor
 
         static void BeforeReload()
         {
+            SceneView.duringSceneGui -= OnSceneGUI;
             SessionState.SetBool(ResumeKey, wantsRunning);
             RememberForReload();
             StopTransport();
+        }
+
+        static void OnSceneGUI(SceneView _)
+        {
+            Event evt = Event.current;
+            if (evt == null) return;
+            if (evt.type == EventType.DragUpdated)
+            {
+                if ((DragAndDrop.objectReferences?.Length ?? 0) > 0 || (DragAndDrop.paths?.Length ?? 0) > 0)
+                {
+                    sceneDragHoverActive = true;
+                    sceneDragHoverUntil = EditorApplication.timeSinceStartup + 0.5;
+                }
+            }
+            else if (evt.type == EventType.DragPerform || evt.type == EventType.DragExited)
+            {
+                sceneDragHoverActive = false;
+                sceneDragHoverUntil = 0;
+            }
         }
 
         static void PlayModeChanged(PlayModeStateChange state)
@@ -984,14 +1009,23 @@ namespace BlenderUnityLive.Editor
                         double effectiveInterval = (!EditorApplication.isFocused && LiveLinkPreview.IsEnabled)
                             ? Math.Max(interval, 0.5)
                             : interval;
-                        nextTick = now + effectiveInterval;
-                        if (!validatedThisTick && hello)
+                        if (sceneDragHoverActive && DragAndDrop.visualMode == DragAndDropVisualMode.None && now >= sceneDragHoverUntil)
+                            sceneDragHoverActive = false;
+                        if (sceneDragHoverActive || now < sceneDragHoverUntil)
                         {
-                            ValidateRoot();
-                            validatedThisTick = true;
-                            nextValidate = now + Math.Max(interval, 0.25);
+                            nextTick = now + Math.Min(effectiveInterval, 0.1);
                         }
-                        SendChanges();
+                        else
+                        {
+                            nextTick = now + effectiveInterval;
+                            if (!validatedThisTick && hello)
+                            {
+                                ValidateRoot();
+                                validatedThisTick = true;
+                                nextValidate = now + Math.Max(interval, 0.25);
+                            }
+                            SendChanges();
+                        }
                     }
                 }
                 if (pendingImmediatePreview)

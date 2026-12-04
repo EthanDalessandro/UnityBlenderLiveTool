@@ -1443,8 +1443,12 @@ def _apply_payload(obj, record, unit):
     if record.get("materials") is not None and obj.type == "MESH":
         if obj.data.users > 1 or obj.data.library is not None:
             obj.data = obj.data.copy()
+        saved_indices = None
+        if payload is None and len(obj.data.polygons) > 0:
+            saved_indices = np.empty(len(obj.data.polygons), dtype=np.int32)
+            obj.data.polygons.foreach_get("material_index", saved_indices)
         old_materials = list(obj.data.materials)
-        obj.data.materials.clear()
+        new_materials = []
         for index, material in enumerate(record["materials"]):
             key = "BUL_" + record["id"] + "_" + str(index)
             mat = bpy.data.materials.get(key) or bpy.data.materials.new(key)
@@ -1462,7 +1466,17 @@ def _apply_payload(obj, record, unit):
                 node.inputs["Base Color"].default_value = mat.diffuse_color
                 node.inputs["Metallic"].default_value = mat.metallic
                 node.inputs["Roughness"].default_value = mat.roughness
-            obj.data.materials.append(mat)
+            new_materials.append(mat)
+        for index, mat in enumerate(new_materials):
+            if index < len(obj.data.materials):
+                obj.data.materials[index] = mat
+            else:
+                obj.data.materials.append(mat)
+        while len(obj.data.materials) > len(new_materials):
+            obj.data.materials.pop()
+        if saved_indices is not None and len(new_materials) > 0:
+            clamped = np.clip(saved_indices, 0, len(new_materials) - 1)
+            obj.data.polygons.foreach_set("material_index", clamped)
         for mat in old_materials:
             if mat and mat.users == 0 and mat.name.startswith("BUL_"):
                 bpy.data.materials.remove(mat)
