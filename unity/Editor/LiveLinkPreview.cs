@@ -198,13 +198,51 @@ namespace BlenderUnityLive.Editor
                 FrameTiming timing = pendingTiming;
                 pendingTiming = default;
                 if (preferAsync)
-                    RequestReadback(transport, session, capture, source, id, timing);
+                {
+                    if (!EditorApplication.isFocused)
+                        ReadbackImmediate(transport, session, source, id, timing);
+                    else
+                        RequestReadback(transport, session, capture, source, id, timing);
+                }
                 else ReadOnMainThread(transport, session, source, id, timing);
             }
             catch (Exception ex)
             {
                 Status(transport, session, "Aperçu Unity : " + ex.Message);
                 nextFrame = now + 2;
+            }
+        }
+
+        static void ReadbackImmediate(LocalTransport transport, string session, RenderTexture source, long id, FrameTiming timing)
+        {
+            int w = source.width, h = source.height;
+            try
+            {
+                // When Unity is unfocused, waiting in-tick avoids 2-6 throttled EditorApplication.update cycles.
+                var request = AsyncGPUReadback.Request(source, 0, TextureFormat.RGBA32);
+                request.WaitForCompletion();
+                if (request.hasError)
+                {
+                    ReadbackFailed(transport, session, id);
+                    return;
+                }
+                if (id > lastReadback)
+                {
+                    lastReadback = id;
+                    readbackFailures = 0;
+                    fallbackStatusSent = false;
+                }
+                if (id > lastPixels)
+                {
+                    var data = request.GetData<byte>();
+                    byte[] rgba = RentPixelBuffer(data.Length);
+                    data.CopyTo(rgba);
+                    SendPixels(transport, session, new PixelFrame(id, w, h, rgba, timing.Completed()));
+                }
+            }
+            catch (Exception)
+            {
+                ReadbackFailed(transport, session, id);
             }
         }
 

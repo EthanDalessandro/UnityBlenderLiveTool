@@ -263,6 +263,19 @@ namespace BlenderUnityLive.Editor
                 if (inPrefab && LiveLinkPreview.SelectedCamera != null &&
                     !PrefabStageUtility.GetCurrentPrefabStage().IsPartOfPrefabContents(LiveLinkPreview.SelectedCamera.gameObject))
                     EditorGUILayout.HelpBox("La caméra est hors du prefab. L'aperçu suit la vue Scene du prefab.", MessageType.Info);
+                if (EditorPrefs.GetInt("InteractionMode", 0) != 1)
+                {
+                    EditorGUILayout.HelpBox(
+                        "Unity limite sa fréquence en arrière-plan (Interaction Mode != No Throttling), ce qui ajoute ~100 ms de délai quand Blender est actif.",
+                        MessageType.Warning);
+                    if (GUILayout.Button("Activer No Throttling dans Unity"))
+                    {
+                        EditorPrefs.SetInt("InteractionMode", 1);
+                        EditorPrefs.SetInt("ApplicationIdleTime", 0);
+                        actionNotice = "Interaction Mode réglé sur No Throttling (rouvrir/fermer Preferences si besoin).";
+                        actionError = "";
+                    }
+                }
 
                 if (inPrefab)
                 {
