@@ -1,5 +1,6 @@
 """Latest-frame buffer and display for Unity camera images."""
 import base64
+import time
 import zlib
 from array import array
 
@@ -26,7 +27,7 @@ def decode_frame(message):
     encoded = message.get("frame")
     fmt = message.get("previewFormat") or "deflate"
     size = width * height * 4
-    if fmt == "rgba" and isinstance(encoded, bytes) and len(encoded) == size:
+    if fmt == "rgba" and isinstance(encoded, (bytes, bytearray)) and len(encoded) == size:
         return "rgba", width, height, encoded
     if (not isinstance(encoded, str) or len(encoded) > MAX_PREVIEW_ENCODED
             or fmt not in {"jpg", "deflate"}):
@@ -119,9 +120,13 @@ class CameraPreview:
         self.status = ""
         self.active_handle = None
         self._float_buf = None
+        self._gpu_buf = None
+        self._gpu_view = None
         self._last_frame = None
         self._overlay_layouts = {}
         self._batch_cache = {}
+        self._pending_timing = None
+        self.metrics = None
 
     def ensure_editor_handler(self):
         if self.image_handle is None and not bpy.app.background:
@@ -141,7 +146,11 @@ class CameraPreview:
     def clear(self):
         self.pending = self.texture = self.scene_uid = None
         self._float_buf = None
+        self._gpu_buf = None
+        self._gpu_view = None
         self._last_frame = None
+        self._pending_timing = None
+        self.metrics = None
         self.size = (0, 0)
         self.status = ""
         self.active_handle = None
@@ -165,23 +174,59 @@ class CameraPreview:
         self.texture = None
         self.pending = None
         self._float_buf = None
+        self._gpu_buf = None
+        self._gpu_view = None
         self._batch_cache.clear()
+
+    def _prepare_rgba_buffer(self, width, height, payload):
+        """Convert uint8 RGBA directly into a reusable GPU float buffer outside POST_PIXEL."""
+        if np is None or bpy.app.background:
+            return None
+        import gpu
+        needed = width * height * 4
+        if self._gpu_buf is None or len(self._gpu_buf) != needed:
+            self._gpu_buf = gpu.types.Buffer("FLOAT", needed)
+            self._gpu_view = np.frombuffer(self._gpu_buf, dtype=np.float32)
+        np.multiply(
+            np.frombuffer(payload, dtype=np.uint8),
+            np.float32(1.0 / 255.0),
+            out=self._gpu_view,
+        )
+        return self._gpu_buf
 
     def receive(self, scene, message):
         self.subscribe(scene)
+        t0 = time.perf_counter()
         decoded = decode_frame(message)
         self._last_frame = decoded
+        stamp = message.get("stamp", 0.0)
+        if stamp > 0.0:
+            self._pending_timing = (
+                stamp,
+                float(message.get("unityWait", 0.0)),
+                float(message.get("unityRender", 0.0)),
+                t0 * 1000.0,
+            )
         if decoded[0] == "jpg":
             _, width, height, payload = decoded
             try:
                 self._stage_jpg_image(payload)
-                self.pending = ("jpg_ready", width, height, None)
+                self.pending = ("jpg_ready", width, height, None, (time.perf_counter() - t0) * 1000.0)
                 self.status = ""
             except (ValueError, TypeError, RuntimeError) as error:
                 self.pending = None
                 self.status = "Affichage Unity : " + str(error)
             return
-        self.pending = decoded
+        _, width, height, payload = decoded
+        try:
+            gpu_buf = self._prepare_rgba_buffer(width, height, payload)
+        except (ValueError, TypeError, RuntimeError):
+            gpu_buf = None
+        prep_ms = (time.perf_counter() - t0) * 1000.0
+        if gpu_buf is not None:
+            self.pending = ("gpu_buf", width, height, gpu_buf, prep_ms)
+        else:
+            self.pending = ("rgba", width, height, payload, prep_ms)
         self.status = ""
 
     def get_overlay_layout(self, scene):
@@ -224,12 +269,12 @@ class CameraPreview:
         if fmt == "jpg":
             try:
                 self._stage_jpg_image(payload)
-                self.pending = ("jpg_ready", width, height, None)
+                self.pending = ("jpg_ready", width, height, None, 0.0)
             except (ValueError, TypeError, RuntimeError) as error:
                 self.pending = None
                 self.status = "Affichage Unity : " + str(error)
         else:
-            self.pending = self._last_frame
+            self.pending = (fmt, width, height, payload, 0.0)
         tag_preview_areas(getattr(bpy.context, "window_manager", None), scene.bul_settings.preview_mode)
 
     def _stage_jpg_image(self, payload):
@@ -245,11 +290,31 @@ class CameraPreview:
             pass
         image.reload()
 
+    def _record_metrics(self, prep_ms, upload_ms):
+        timing = self._pending_timing
+        if timing is None:
+            return
+        self._pending_timing = None
+        stamp, unity_wait, unity_render, recv_ms = timing
+        now_ms = time.perf_counter() * 1000.0
+        e2e_ms = max(0.0, now_ms - stamp)
+        transport_ms = max(0.0, recv_ms - stamp - unity_wait - unity_render)
+        blender_ms = prep_ms + upload_ms
+        self.metrics = (e2e_ms, unity_wait, unity_render, transport_ms, blender_ms)
+
+    def _header_label(self, suffix=""):
+        base = "APERÇU · CAMÉRA UNITY" + suffix
+        if self.metrics is None:
+            return base
+        e2e, u_wait, u_render, transport, blender = self.metrics
+        return f"{base} · {e2e:.0f}ms (U {u_wait:.0f}+{u_render:.0f} | T {transport:.0f} | B {blender:.0f})"
+
     def _upload_pending(self):
         if self.pending is None:
             return
         import gpu
-        fmt, width, height, payload = self.pending
+        t0 = time.perf_counter()
+        fmt, width, height, payload, prep_ms = self.pending
         self.pending = None
         if fmt == "jpg_ready":
             try:
@@ -258,6 +323,16 @@ class CameraPreview:
                     return
                 self.texture = gpu.texture.from_image(image)
                 self.size = width, height
+                self._record_metrics(prep_ms, (time.perf_counter() - t0) * 1000.0)
+            except (ValueError, TypeError, RuntimeError) as error:
+                self.status = "Affichage Unity : " + str(error)
+            return
+
+        if fmt == "gpu_buf":
+            try:
+                self.texture = gpu.types.GPUTexture((width, height), format="RGBA8", data=payload)
+                self.size = width, height
+                self._record_metrics(prep_ms, (time.perf_counter() - t0) * 1000.0)
             except (ValueError, TypeError, RuntimeError) as error:
                 self.status = "Affichage Unity : " + str(error)
             return
@@ -279,6 +354,7 @@ class CameraPreview:
             buffer = gpu.types.Buffer("FLOAT", len(pixels), pixels)
             self.texture = gpu.types.GPUTexture((width, height), format="RGBA8", data=buffer)
             self.size = width, height
+            self._record_metrics(prep_ms, (time.perf_counter() - t0) * 1000.0)
         except (ValueError, TypeError, RuntimeError) as error:
             self.status = "Affichage Unity : " + str(error)
 
@@ -407,7 +483,7 @@ class CameraPreview:
         blf.color(0, 0.92, 0.92, 0.92, 1)
         blf.size(0, 11)
         blf.position(0, x + 8, y + h + 6, 0)
-        blf.draw(0, "APERÇU · CAMÉRA UNITY")
+        blf.draw(0, self._header_label())
 
     def draw_editor(self):
         space = getattr(bpy.context, "space_data", None)
@@ -454,7 +530,7 @@ class CameraPreview:
             blf.color(0, 0.85, 0.85, 0.85, 1.0)
             blf.size(0, 12)
             blf.position(0, pad, region.height - header_h + 6, 0)
-            blf.draw(0, f"APERÇU · CAMÉRA UNITY ({width}×{height})")
+            blf.draw(0, self._header_label(f" ({width}×{height})"))
         else:
             self._draw_centered_text(blf, region, self.status or "En attente de la caméra Unity…")
 

@@ -30,6 +30,7 @@ namespace BlenderUnityLive.Editor
 
         internal const int MaxFrameBytes = 64 * 1024 * 1024;
         const long MaxQueuedBytes = 128L * 1024 * 1024;
+        const int PreviewSocketBuffer = 8 * 1024 * 1024;
         readonly ConcurrentQueue<Incoming> incoming = new ConcurrentQueue<Incoming>();
         readonly ConcurrentQueue<byte[]> outgoing = new ConcurrentQueue<byte[]>();
         sealed class PreviewPacket
@@ -113,8 +114,10 @@ namespace BlenderUnityLive.Editor
             int count = checked((int)frame.Length);
             if (incoming.Count >= 128 || Interlocked.Read(ref incomingBytes) + count > MaxQueuedBytes)
                 throw new IOException("File de réception pleine : ralentir la fréquence.");
+            long arrived = Stopwatch.GetTimestamp();
             // JsonUtility supports background deserialization of these plain data classes.
             var message = LiveLinkJson.Parse(encoding.GetString(frame.GetBuffer(), 0, count));
+            message.arrived = arrived;
             Interlocked.Add(ref incomingBytes, count);
             incoming.Enqueue(new Incoming(EventKind.Message, message, count));
         }
@@ -144,6 +147,9 @@ namespace BlenderUnityLive.Editor
                     {
                         client = listener.AcceptTcpClient();
                         client.NoDelay = true;
+                        // Lets a whole raw preview frame leave in one pass instead of trickling through WouldBlock.
+                        client.SendBufferSize = PreviewSocketBuffer;
+                        client.ReceiveBufferSize = PreviewSocketBuffer;
                         client.Client.Blocking = false;
                         ClearOutgoing();
                         connected = true;

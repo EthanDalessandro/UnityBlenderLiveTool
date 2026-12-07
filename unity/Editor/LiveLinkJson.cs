@@ -83,6 +83,12 @@ namespace BlenderUnityLive.Editor
             if (message.modal) b.Append(",\"modal\":true");
             if (message.sequence != 0) b.Append(",\"sequence\":").Append(message.sequence);
             if (message.received != 0) b.Append(",\"received\":").Append(message.received);
+            if (message.stamp > 0 && !double.IsInfinity(message.stamp))
+            {
+                b.Append(",\"stamp\":").Append(message.stamp.ToString("R", CultureInfo.InvariantCulture));
+                b.Append(",\"unityWait\":"); Number(b, message.unityWait);
+                b.Append(",\"unityRender\":"); Number(b, message.unityRender);
+            }
             if (message.type == "sync")
             {
                 b.Append(",\"full\":").Append(message.full ? "true" : "false");

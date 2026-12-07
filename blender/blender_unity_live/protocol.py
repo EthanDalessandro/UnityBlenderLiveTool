@@ -54,45 +54,53 @@ class Frames:
     def __init__(self):
         self.buffer = bytearray()
         self.preview_header = None
-        self.preview_bytes = 0
-        self._peak_size = 0
+        self.preview_frame = None
+        self.preview_filled = 0
+
+    @property
+    def preview_pending(self):
+        return self.preview_header is not None
 
     def feed(self, chunk):
-        self.buffer.extend(chunk)
-        self._peak_size = max(self._peak_size, len(self.buffer))
+        """Raw preview pixels are copied once, straight into their own frame buffer."""
         messages = []
-        while True:
+        view = memoryview(chunk)
+        pos, size = 0, len(chunk)
+        while pos < size:
             if self.preview_header is not None:
-                size = self.preview_bytes
-                if len(self.buffer) < size:
-                    break
-                self.preview_header["frame"] = bytes(memoryview(self.buffer)[:size])
-                del self.buffer[:size]
-                messages.append(self.preview_header)
-                self.preview_header = None
+                take = min(size - pos, len(self.preview_frame) - self.preview_filled)
+                self.preview_frame[self.preview_filled:self.preview_filled + take] = view[pos:pos + take]
+                self.preview_filled += take
+                pos += take
+                if self.preview_filled == len(self.preview_frame):
+                    self.preview_header["frame"] = self.preview_frame
+                    messages.append(self.preview_header)
+                    self.preview_header = self.preview_frame = None
                 continue
-            end = self.buffer.find(b"\n")
-            if end < 0:
-                if len(self.buffer) > MAX_FRAME:
-                    raise ValueError("Message trop volumineux")
-                break
-            if end > MAX_FRAME:
+            end = chunk.find(b"\n", pos)
+            if len(self.buffer) + (size if end < 0 else end) - pos > MAX_FRAME:
                 raise ValueError("Message trop volumineux")
-            raw = bytes(self.buffer[:end])
-            del self.buffer[:end + 1]
+            if end < 0:
+                self.buffer += view[pos:]
+                break
+            if self.buffer:
+                self.buffer += view[pos:end]
+                raw = bytes(self.buffer)
+                self.buffer = bytearray()
+            else:
+                raw = chunk[pos:end]
+            pos = end + 1
             if not raw:
                 continue
-            message = json.loads(raw.decode("utf-8"), parse_constant=_invalid_number)
+            message = json.loads(raw, parse_constant=_invalid_number)
             validate(message)
             if message["type"] == "preview" and message.get("previewFormat") == "rgba":
                 # The JSON header is followed by exactly width × height × 4 bytes.
                 self.preview_header = message
-                self.preview_bytes = message["previewWidth"] * message["previewHeight"] * 4
+                self.preview_frame = bytearray(message["previewWidth"] * message["previewHeight"] * 4)
+                self.preview_filled = 0
             else:
                 messages.append(message)
-        if not self.buffer and self._peak_size > 1024 * 1024:
-            self.buffer = bytearray()
-            self._peak_size = 0
         return messages
 
 
@@ -135,6 +143,10 @@ def validate(message):
     if kind == "hello":
         return
     if kind == "preview":
+        for key in ("stamp", "unityWait", "unityRender"):
+            value = message.get(key, 0)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < 1e15:
+                raise ValueError("Mesure de latence invalide")
         if message.get("previewFormat") == "rgba" and "frame" not in message:
             preview_size(message)
             return

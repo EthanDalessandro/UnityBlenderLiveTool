@@ -41,6 +41,11 @@ namespace BlenderUnityLive.Editor
         public bool full;
         public ObjectRecord[] objects;
         public string[] deleted;
+        // Latency probe: Blender's clock is echoed untouched; Unity only adds its own durations.
+        public double stamp;
+        public float unityWait;
+        public float unityRender;
+        [NonSerialized] internal long arrived;
     }
 
     [Serializable]

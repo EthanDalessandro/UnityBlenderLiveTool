@@ -30,6 +30,12 @@ namespace BlenderUnityLive.Editor
         static double retryAsyncAt;
         static int readbackFailures;
         static long captureId, lastReadback, lastPixels, lastSent;
+        static FrameTiming pendingTiming;
+        static SceneView drivenView;
+        static Vector3 drivenPosition;
+        static Quaternion drivenRotation;
+        static float drivenFov;
+        static bool drivenOrtho;
         static Camera fallbackCamera;
         static Camera sceneViewMirror;
         static readonly CaptureBuffer[] captures = { new CaptureBuffer(), new CaptureBuffer() };
@@ -46,7 +52,35 @@ namespace BlenderUnityLive.Editor
         {
             internal bool InUse, RequestedMsaa;
             internal long ReadbackId;
+            internal AsyncGPUReadbackRequest Request;
             internal RenderTexture Target, Resolve;
+        }
+
+        // Blender's stamp of the oldest change not yet visible, plus Unity-side durations in milliseconds.
+        readonly struct FrameTiming
+        {
+            internal readonly double Stamp;
+            internal readonly float WaitMs, RenderMs;
+            internal readonly long Applied;
+
+            internal FrameTiming(double stamp, float waitMs, long applied, float renderMs = 0)
+            {
+                Stamp = stamp;
+                WaitMs = waitMs;
+                Applied = applied;
+                RenderMs = renderMs;
+            }
+
+            internal FrameTiming Completed() =>
+                Stamp > 0 ? new FrameTiming(Stamp, WaitMs, Applied, Milliseconds(Applied, System.Diagnostics.Stopwatch.GetTimestamp())) : this;
+
+            internal void WriteTo(SyncMessage message)
+            {
+                if (Stamp <= 0) return;
+                message.stamp = Stamp;
+                message.unityWait = WaitMs;
+                message.unityRender = RenderMs;
+            }
         }
 
         readonly struct PixelFrame
@@ -54,14 +88,27 @@ namespace BlenderUnityLive.Editor
             internal readonly long Id;
             internal readonly int Width, Height;
             internal readonly byte[] Pixels;
+            internal readonly FrameTiming Timing;
 
-            internal PixelFrame(long id, int width, int height, byte[] pixels)
+            internal PixelFrame(long id, int width, int height, byte[] pixels, FrameTiming timing)
             {
                 Id = id;
                 Width = width;
                 Height = height;
                 Pixels = pixels;
+                Timing = timing;
             }
+        }
+
+        static float Milliseconds(long from, long to) =>
+            from == 0 || to < from ? 0f : (float)((to - from) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+
+        /// <summary>Remembers the oldest applied Blender change until a rendered frame carries it back.</summary>
+        internal static void NoteRemoteChange(SyncMessage message)
+        {
+            if (!enabled || message == null || !(message.stamp > 0) || double.IsInfinity(message.stamp) || pendingTiming.Stamp > 0) return;
+            long applied = System.Diagnostics.Stopwatch.GetTimestamp();
+            pendingTiming = new FrameTiming(message.stamp, Milliseconds(message.arrived, applied), applied);
         }
 
         internal static Camera SelectedCamera { get; set; }
@@ -83,6 +130,8 @@ namespace BlenderUnityLive.Editor
             waitingForEncoding = null;
             nextFrame = 0;
             lastStatus = null;
+            pendingTiming = default;
+            drivenView = null;
         }
 
         internal static void RequestImmediateFrame()
@@ -99,6 +148,8 @@ namespace BlenderUnityLive.Editor
             lastStatus = null;
             fallbackStatusSent = false;
             fallbackCamera = null;
+            pendingTiming = default;
+            drivenView = null;
             Release();
         }
 
@@ -106,6 +157,9 @@ namespace BlenderUnityLive.Editor
         {
             if (!enabled) return;
             PumpEncoding(transport, session);
+            // Poll in-flight readbacks now instead of waiting for Unity's next automatic update.
+            foreach (CaptureBuffer pending in captures)
+                if (pending.InUse) pending.Request.Update();
 
             double now = EditorApplication.timeSinceStartup;
             if (now < nextFrame) return;
@@ -141,9 +195,11 @@ namespace BlenderUnityLive.Editor
                 Render(camera, capture.Target);
                 RenderTexture source = capture.Target;
                 long id = ++captureId;
+                FrameTiming timing = pendingTiming;
+                pendingTiming = default;
                 if (preferAsync)
-                    RequestReadback(transport, session, capture, source, id);
-                else ReadOnMainThread(transport, session, source, id);
+                    RequestReadback(transport, session, capture, source, id, timing);
+                else ReadOnMainThread(transport, session, source, id, timing);
             }
             catch (Exception ex)
             {
@@ -152,7 +208,7 @@ namespace BlenderUnityLive.Editor
             }
         }
 
-        static void RequestReadback(LocalTransport transport, string session, CaptureBuffer capture, RenderTexture source, long id)
+        static void RequestReadback(LocalTransport transport, string session, CaptureBuffer capture, RenderTexture source, long id, FrameTiming timing)
         {
             int ticket = generation;
             int w = source.width, h = source.height;
@@ -161,7 +217,7 @@ namespace BlenderUnityLive.Editor
             try
             {
                 // Each request retains its own render target until Unity delivers the callback.
-                AsyncGPUReadback.Request(source, 0, TextureFormat.RGBA32, request =>
+                capture.Request = AsyncGPUReadback.Request(source, 0, TextureFormat.RGBA32, request =>
                 {
                     if (capture.ReadbackId == id) capture.InUse = false;
                     if (ticket != generation || !enabled)
@@ -185,7 +241,7 @@ namespace BlenderUnityLive.Editor
                         var data = request.GetData<byte>();
                         byte[] rgba = RentPixelBuffer(data.Length);
                         data.CopyTo(rgba);
-                        SendPixels(transport, session, new PixelFrame(id, w, h, rgba));
+                        SendPixels(transport, session, new PixelFrame(id, w, h, rgba, timing.Completed()));
                     }
                 });
             }
@@ -226,7 +282,7 @@ namespace BlenderUnityLive.Editor
             if (view != null && view.camera != null)
             {
                 aspect = view.camera.aspect > .1f ? view.camera.aspect : view.position.width / Mathf.Max(1f, view.position.height);
-                return SyncSceneViewMirror(view.camera, stage);
+                return SyncSceneViewMirror(view, stage);
             }
 
             var scene = stage != null ? stage.scene : SceneManager.GetActiveScene();
@@ -251,8 +307,9 @@ namespace BlenderUnityLive.Editor
             return null;
         }
 
-        static Camera SyncSceneViewMirror(Camera sceneCam, PrefabStage stage)
+        static Camera SyncSceneViewMirror(SceneView view, PrefabStage stage)
         {
+            Camera sceneCam = view.camera;
             if (sceneViewMirror == null)
             {
                 var go = new GameObject("Blender Unity Live SceneView Preview") { hideFlags = HideFlags.HideAndDontSave };
@@ -266,37 +323,46 @@ namespace BlenderUnityLive.Editor
             sceneViewMirror.rect = new Rect(0, 0, 1, 1);
             sceneViewMirror.ResetAspect();
             sceneViewMirror.transform.SetPositionAndRotation(sceneCam.transform.position, sceneCam.transform.rotation);
+            // The SceneView camera only follows pivot/rotation on its next repaint, which Unity defers while
+            // unfocused: use Blender's pose directly so the preview never lags one SceneView repaint behind.
+            if (drivenView == view && !EditorApplication.isFocused)
+            {
+                sceneViewMirror.transform.SetPositionAndRotation(drivenPosition, drivenRotation);
+                sceneViewMirror.orthographic = drivenOrtho;
+                if (!drivenOrtho) sceneViewMirror.fieldOfView = drivenFov;
+            }
+            else drivenView = null;
             Scene sourceScene = sceneCam.scene;
             Scene renderScene = stage != null ? stage.scene : sourceScene;
             if (sceneViewMirror.scene != renderScene) sceneViewMirror.scene = renderScene;
             return sceneViewMirror;
         }
 
-        internal static void ApplyViewportCamera(SyncMessage message, Matrix4x4 frame)
+        internal static bool ApplyViewportCamera(SyncMessage message, Matrix4x4 frame)
         {
-            if (!enabled || SelectedCamera != null || EditorApplication.isFocused || message == null) return;
+            if (!enabled || SelectedCamera != null || EditorApplication.isFocused || message == null) return false;
             if (!Finite(message.viewPosition, 3) || !Finite(message.viewRotation, 4) ||
                 float.IsNaN(message.viewDistance) || float.IsInfinity(message.viewDistance) ||
                 float.IsNaN(message.viewFov) || float.IsInfinity(message.viewFov) ||
                 float.IsNaN(message.viewOrthoSize) || float.IsInfinity(message.viewOrthoSize))
-                return;
+                return false;
 
             Quaternion rawRot = new Quaternion(message.viewRotation[0], message.viewRotation[1],
                 message.viewRotation[2], message.viewRotation[3]);
             float sqr = rawRot.x * rawRot.x + rawRot.y * rawRot.y + rawRot.z * rawRot.z + rawRot.w * rawRot.w;
-            if (sqr < 1e-10f) return;
+            if (sqr < 1e-10f) return false;
             rawRot = new Quaternion(rawRot.x, rawRot.y, rawRot.z, rawRot.w).normalized;
 
             SceneView view = SceneView.lastActiveSceneView;
             if (view == null && SceneView.sceneViews.Count > 0) view = SceneView.sceneViews[0] as SceneView;
-            if (view == null) return;
+            if (view == null) return false;
 
             Vector3 localPos = new Vector3(message.viewPosition[0], message.viewPosition[1], message.viewPosition[2]);
             Quaternion localRot = rawRot * ComponentRotation;
             Vector3 worldPos = frame.MultiplyPoint3x4(localPos);
             Vector3 forward = frame.MultiplyVector(localRot * Vector3.forward);
             Vector3 up = frame.MultiplyVector(localRot * Vector3.up);
-            if (forward.sqrMagnitude < 1e-10f || up.sqrMagnitude < 1e-10f) return;
+            if (forward.sqrMagnitude < 1e-10f || up.sqrMagnitude < 1e-10f) return false;
 
             Quaternion worldRot = Quaternion.LookRotation(forward.normalized, up.normalized);
             float frameScale = Mathf.Max(1e-4f, frame.lossyScale.magnitude / Mathf.Sqrt(3f));
@@ -304,9 +370,9 @@ namespace BlenderUnityLive.Editor
 
             view.orthographic = message.viewOrthographic;
             view.rotation = worldRot;
+            float fov = Mathf.Clamp(message.viewFov > 1f ? message.viewFov : 60f, 5f, 170f);
             if (!message.viewOrthographic)
             {
-                float fov = Mathf.Clamp(message.viewFov > 1f ? message.viewFov : 60f, 5f, 170f);
                 if (view.cameraSettings != null) view.cameraSettings.fieldOfView = fov;
                 view.size = Mathf.Max(0.01f, distance * Mathf.Sin(fov * 0.5f * Mathf.Deg2Rad));
             }
@@ -318,6 +384,13 @@ namespace BlenderUnityLive.Editor
             float actualDistance = view.cameraDistance > 0.001f ? view.cameraDistance : distance;
             view.pivot = worldPos + (worldRot * Vector3.forward) * actualDistance;
             view.Repaint();
+            drivenView = view;
+            drivenRotation = worldRot;
+            drivenPosition = view.pivot - (worldRot * Vector3.forward) * actualDistance;
+            drivenOrtho = message.viewOrthographic;
+            drivenFov = fov;
+            nextFrame = 0;
+            return true;
         }
 
         static bool Finite(float[] values, int expected)
@@ -385,7 +458,7 @@ namespace BlenderUnityLive.Editor
             finally { camera.targetTexture = previous; }
         }
 
-        static void ReadOnMainThread(LocalTransport transport, string session, RenderTexture source, long id)
+        static void ReadOnMainThread(LocalTransport transport, string session, RenderTexture source, long id, FrameTiming timing)
         {
             nextFrame = EditorApplication.timeSinceStartup + 1.0 / Math.Min(targetFps, SynchronousFps);
             if (cpuTexture == null || cpuTexture.width != source.width || cpuTexture.height != source.height)
@@ -402,7 +475,7 @@ namespace BlenderUnityLive.Editor
                 var data = cpuTexture.GetRawTextureData<byte>();
                 byte[] rgba = RentPixelBuffer(data.Length);
                 data.CopyTo(rgba);
-                SendPixels(transport, session, new PixelFrame(id, source.width, source.height, rgba));
+                SendPixels(transport, session, new PixelFrame(id, source.width, source.height, rgba, timing.Completed()));
             }
             finally { RenderTexture.active = previous; }
         }
@@ -413,11 +486,13 @@ namespace BlenderUnityLive.Editor
             if (rawSupported && (long)frame.Pixels.Length * targetFps <= RawBytesPerSecond)
             {
                 waitingForEncoding = null;
-                Publish(transport, frame.Id, LiveLinkJson.Serialize(new SyncMessage
+                var header = new SyncMessage
                 {
                     type = "preview", session = session, previewFormat = "rgba",
                     previewWidth = frame.Width, previewHeight = frame.Height
-                }), frame.Pixels);
+                };
+                frame.Timing.WriteTo(header);
+                Publish(transport, frame.Id, LiveLinkJson.Serialize(header), frame.Pixels);
                 return;
             }
             // Only keep the latest uncompressed image while the compression worker is busy.
@@ -457,6 +532,7 @@ namespace BlenderUnityLive.Editor
             int w = frame.Width, h = frame.Height;
             byte[] rgba = frame.Pixels;
             int quality = jpegQuality;
+            FrameTiming timing = frame.Timing;
             encodingGeneration = generation;
             encodingId = frame.Id;
             encoding = Task.Run(() =>
@@ -464,22 +540,26 @@ namespace BlenderUnityLive.Editor
                 byte[] jpg = ImageConversion.EncodeArrayToJPG(rgba, GraphicsFormat.R8G8B8A8_UNorm, (uint)w, (uint)h, 0, quality);
                 if (jpg != null && jpg.Length > 0)
                 {
-                    return LiveLinkJson.Serialize(new SyncMessage
+                    var jpgHeader = new SyncMessage
                     {
                         type = "preview", session = session, previewFormat = "jpg",
                         previewWidth = w, previewHeight = h,
                         frame = Convert.ToBase64String(jpg)
-                    });
+                    };
+                    timing.WriteTo(jpgHeader);
+                    return LiveLinkJson.Serialize(jpgHeader);
                 }
                 using var bytes = new MemoryStream();
                 using (var deflate = new DeflateStream(bytes, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true))
                     deflate.Write(rgba, 0, rgba.Length);
-                return LiveLinkJson.Serialize(new SyncMessage
+                var deflateHeader = new SyncMessage
                 {
                     type = "preview", session = session, previewFormat = "deflate",
                     previewWidth = w, previewHeight = h,
                     frame = Convert.ToBase64String(bytes.GetBuffer(), 0, checked((int)bytes.Length))
-                });
+                };
+                timing.WriteTo(deflateHeader);
+                return LiveLinkJson.Serialize(deflateHeader);
             });
         }
 

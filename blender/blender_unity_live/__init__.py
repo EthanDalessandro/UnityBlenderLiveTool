@@ -25,7 +25,7 @@ from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, EnumProperty, IntProperty, PointerProperty, StringProperty
 from mathutils import Matrix, Quaternion
 
-from .protocol import Frames, MAX_FRAME, encode, encode_mesh
+from .protocol import Frames, MAX_FRAME, MAX_PREVIEW_HEIGHT, MAX_PREVIEW_WIDTH, encode, encode_mesh
 from .preview import (
     OVERLAY_HEADER_HEIGHT,
     OVERLAY_MARGIN,
@@ -55,6 +55,16 @@ _NAV_MODAL_PREFIXES = (
 )
 MAX_PREVIEW_TRANSFORMS = 128
 PREVIEW_SYNC_WINDOW = 6
+RECV_CHUNK = 1024 * 1024
+RECV_BUDGET = 4 * 1024 * 1024
+# A raw preview frame in progress may exceed the regular budget so it is never split across UI ticks.
+RECV_PREVIEW_BUDGET = RECV_BUDGET + MAX_PREVIEW_WIDTH * MAX_PREVIEW_HEIGHT * 4
+SOCKET_BUFFER = 8 * 1024 * 1024
+
+
+def _stamp():
+    """Blender-side clock echoed by Unity in preview headers to measure end-to-end latency."""
+    return round(time.perf_counter() * 1000.0, 3)
 
 
 class SyncConflict(ValueError):
@@ -455,6 +465,7 @@ class Bridge:
         self.preview_dirty = False
         self.latest_preview = None
         self.modal_active = False
+        self.change_stamp = None
 
     @property
     def scene(self):
@@ -538,12 +549,14 @@ class Bridge:
 
     def queue_sync(self, message):
         seq = self.sequence + 1
+        stamp = self.change_stamp if self.change_stamp is not None else _stamp()
         try:
-            payload = encode(dict(message, sequence=seq))
+            payload = encode(dict(message, sequence=seq, stamp=stamp))
         except ValueError as error:
             raise PayloadTooLargeError(str(error)) from error
         if len(self.pending) >= 16 or sum(map(len, self.pending.values())) + len(payload) > MAX_FRAME * 2:
             raise ValueError("Trop de changements en attente")
+        self.change_stamp = None
         self.sequence = seq
         self.pending[seq] = payload
         fields = {obj["id"]: (set(obj["fields"]) if "fields" in obj else None) for obj in message["objects"]}
@@ -602,6 +615,7 @@ class Bridge:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.setblocking(False)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, SOCKET_BUFFER)
         code = self.sock.connect_ex(("127.0.0.1", self.port))
         accepted = {0, errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY, 10035, 10036, 10037}
         if code not in accepted:
@@ -643,13 +657,15 @@ class Bridge:
             self.close("Unity ne répond pas au protocole")
             return
         # Bound work per UI tick; never block Blender's main thread on I/O.
-        for _ in range(16):
+        received = 0
+        while received < RECV_BUDGET or (self.frames.preview_pending and received < RECV_PREVIEW_BUDGET):
             try:
-                data = self.sock.recv(262144)
+                data = self.sock.recv(RECV_CHUNK)
             except BlockingIOError:
                 break
             if not data:
                 raise ConnectionError("Unity déconnecté")
+            received += len(data)
             for message in self.frames.feed(data):
                 if message["type"] == "hello":
                     self.accept_hello(message)
@@ -893,6 +909,9 @@ class Bridge:
             self.modal_active = modal
             self.ui_dirty = True
             self.full = False
+        elif geometry_allowed:
+            # Nothing reached Unity: do not charge this wait to a later, unrelated edit.
+            self.change_stamp = None
         if geometry_allowed:
             finished = time.monotonic()
             elapsed = finished - now
@@ -940,6 +959,8 @@ class Bridge:
             self.queue_sync(dict(self.envelope("sync"), full=False, objects=changed, deleted=[], modal=modal))
             self.baseline.update(baseline)
             self.modal_active = modal
+        else:
+            self.change_stamp = None
 
     def _active_view_3d(self, scene):
         wm = getattr(bpy.context, "window_manager", None)
@@ -1018,6 +1039,7 @@ class Bridge:
         self.next_preview_camera = now + 1 / max(5, settings.preview_fps)
         self.queue(dict(
             self.envelope("preview_camera"),
+            stamp=_stamp(),
             viewPosition=list(pos_u),
             viewRotation=list(rot_u),
             viewDistance=distance,
@@ -1521,6 +1543,8 @@ def _depsgraph_changed(scene, depsgraph):
     for update in depsgraph.updates:
         data = update.id
         if isinstance(data, bpy.types.Object):
+            if (update.is_updated_geometry or update.is_updated_transform) and _bridge.change_stamp is None:
+                _bridge.change_stamp = _stamp()
             if update.is_updated_geometry:
                 _dirty_objects.add(data.original.as_pointer())
             if track_transforms and update.is_updated_transform:

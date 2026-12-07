@@ -912,7 +912,11 @@ namespace BlenderUnityLive.Editor
                     }
                     if (message.type == "preview_camera")
                     {
-                        LiveLinkPreview.ApplyViewportCamera(message, LiveLinkCodec.ScopeFrameMatrix(Root));
+                        if (LiveLinkPreview.ApplyViewportCamera(message, LiveLinkCodec.ScopeFrameMatrix(Root)))
+                        {
+                            lastRemoteActivity = now;
+                            LiveLinkPreview.NoteRemoteChange(message);
+                        }
                         continue;
                     }
                     if (message.type == "ack") { AcceptAck(message.received); continue; }
@@ -1035,6 +1039,9 @@ namespace BlenderUnityLive.Editor
                 }
                 RefreshPreviewAndAssets(now);
                 CleanSavedPrefab(now);
+                // Unity idles its editor loop while unfocused; keep it ticking while Blender is driving the preview.
+                if (LiveLinkPreview.IsEnabled && !EditorApplication.isFocused && now - lastRemoteActivity < 1.0)
+                    EditorApplication.QueuePlayerLoopUpdate();
             }
             catch (Exception ex)
             {
@@ -1454,6 +1461,7 @@ namespace BlenderUnityLive.Editor
             foreach (string id in importingMessage.deleted ?? Array.Empty<string>()) baseline.Remove(id);
             received = importingMessage.sequence;
             bool endedModal = activeGestureGroup >= 0 && gestureModalActive && !importingMessage.modal;
+            LiveLinkPreview.NoteRemoteChange(importingMessage);
             EndImport();
             if (endedModal) FinalizeGesture();
             HasSnapshot = streaming == null;
