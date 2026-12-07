@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.IO.Compression;
+using System.IO.MemoryMappedFiles;
 using System.Threading.Tasks;
 using UnityEditor;
 using UnityEditor.SceneManagement;
@@ -22,7 +23,14 @@ namespace BlenderUnityLive.Editor
         const double ReadbackRetryDelay = 2;
         static bool enabled, preferAsync;
         static bool rawSupported;
+        static bool shmEnabled, shmFailed;
         static bool fallbackStatusSent;
+        const int ShmSlotBytes = 1920 * 1080 * 4;
+        const long ShmTotalBytes = ShmSlotBytes * 2L;
+        static MemoryMappedFile shmFile;
+        static MemoryMappedViewAccessor shmView;
+        static string shmName;
+        static int shmSlot;
         static int generation;
         static int width = 640;
         static int targetFps = 30;
@@ -121,13 +129,16 @@ namespace BlenderUnityLive.Editor
         internal static Camera SelectedCamera { get; set; }
         internal static bool IsEnabled => enabled;
 
-        internal static void Configure(bool request, int requestedWidth, int requestedFps, int requestedQuality, bool supportsRaw)
+        internal static void Configure(bool request, int requestedWidth, int requestedFps, int requestedQuality, bool supportsRaw, bool useShm = false)
         {
             if (!request) { Stop(); return; }
             width = Mathf.Clamp(requestedWidth, 256, 1920);
             targetFps = Mathf.Clamp(requestedFps > 0 ? requestedFps : 60, 5, 60);
             jpegQuality = Mathf.Clamp(requestedQuality > 0 ? requestedQuality : 82, 40, 95);
             rawSupported = supportsRaw;
+            shmEnabled = useShm && Application.platform == RuntimePlatform.WindowsEditor;
+            if (!shmEnabled) ReleaseShm();
+            else shmFailed = false;
             preferAsync = SystemInfo.supportsAsyncGPUReadback;
             retryAsyncAt = double.PositiveInfinity;
             readbackFailures = 0;
@@ -527,9 +538,49 @@ namespace BlenderUnityLive.Editor
             finally { RenderTexture.active = previous; }
         }
 
+        static bool TryWriteShm(string session, byte[] pixels, out string name, out int offset)
+        {
+            name = null;
+            offset = 0;
+            if (!shmEnabled || shmFailed || pixels == null || pixels.Length > ShmSlotBytes) return false;
+            try
+            {
+                if (shmFile == null || shmView == null)
+                {
+                    shmName = "BUL_Preview_" + session;
+                    shmFile = MemoryMappedFile.CreateOrOpen(shmName, ShmTotalBytes);
+                    shmView = shmFile.CreateViewAccessor(0, ShmTotalBytes, MemoryMappedFileAccess.ReadWrite);
+                }
+                shmSlot = 1 - shmSlot;
+                offset = shmSlot * ShmSlotBytes;
+                shmView.WriteArray(offset, pixels, 0, pixels.Length);
+                name = shmName;
+                return true;
+            }
+            catch (Exception)
+            {
+                shmFailed = true;
+                ReleaseShm();
+                return false;
+            }
+        }
+
         static void SendPixels(LocalTransport transport, string session, PixelFrame frame)
         {
             lastPixels = frame.Id;
+            if (TryWriteShm(session, frame.Pixels, out string mapName, out int offset))
+            {
+                waitingForEncoding = null;
+                var header = new SyncMessage
+                {
+                    type = "preview", session = session, previewFormat = "shm",
+                    previewShmName = mapName, previewShmOffset = offset,
+                    previewWidth = frame.Width, previewHeight = frame.Height
+                };
+                frame.Timing.WriteTo(header);
+                Publish(transport, frame.Id, LiveLinkJson.Serialize(header));
+                return;
+            }
             if (rawSupported && (long)frame.Pixels.Length * targetFps <= RawBytesPerSecond)
             {
                 waitingForEncoding = null;
@@ -631,8 +682,18 @@ namespace BlenderUnityLive.Editor
             return slot;
         }
 
+        static void ReleaseShm()
+        {
+            shmView?.Dispose();
+            shmView = null;
+            shmFile?.Dispose();
+            shmFile = null;
+            shmName = null;
+        }
+
         static void Release()
         {
+            ReleaseShm();
             foreach (CaptureBuffer capture in captures)
             {
                 capture.InUse = false;

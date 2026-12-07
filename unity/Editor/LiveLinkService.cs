@@ -330,21 +330,13 @@ namespace BlenderUnityLive.Editor
                     continue;
                 Transform tr = state.Marker.transform;
                 if (prefab) RecordGestureStartTransform(tr);
-                if (incoming.position != null && incoming.position.Length == 3)
-                {
-                    tr.localPosition = new Vector3(incoming.position[0], incoming.position[1], incoming.position[2]);
-                    state.Record.position = incoming.position;
-                }
-                if (incoming.rotation != null && incoming.rotation.Length == 4)
-                {
-                    tr.localRotation = new Quaternion(incoming.rotation[0], incoming.rotation[1], incoming.rotation[2], incoming.rotation[3]);
-                    state.Record.rotation = incoming.rotation;
-                }
-                if (incoming.scale != null && incoming.scale.Length == 3)
-                {
-                    tr.localScale = new Vector3(incoming.scale[0], incoming.scale[1], incoming.scale[2]);
-                    state.Record.scale = incoming.scale;
-                }
+                if (!LiveLinkCodec.TryApplyLiveTransform(Root, state.Marker, incoming, state.Record.parentId, prefab))
+                    continue;
+                // Re-capture through CaptureObject so baseline matches Unity's post-Transform floats bit-for-bit.
+                var captured = LiveLinkCodec.CaptureObject(Root, state.Marker, includeGeometry: false, includeMaterials: false);
+                captured.Geometry = state.Geometry;
+                captured.Record.materials = state.Record.materials;
+                baseline[incoming.id] = captured;
                 appliedAny = true;
             }
             if (!appliedAny) return;
@@ -956,7 +948,7 @@ namespace BlenderUnityLive.Editor
                     if (message.type == "preview_request")
                     {
                         LiveLinkPreview.Configure(message.previewEnabled, message.previewWidth, message.previewFps,
-                            message.previewQuality, message.previewFormat == "rgba");
+                            message.previewQuality, message.previewFormat == "rgba", message.previewShm);
                         if (!message.previewEnabled) ResumePrefabAutoSave();
                         continue;
                     }

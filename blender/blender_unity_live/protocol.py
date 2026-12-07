@@ -147,6 +147,14 @@ def validate(message):
             value = message.get(key, 0)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < 1e15:
                 raise ValueError("Mesure de latence invalide")
+        if message.get("previewFormat") == "shm":
+            preview_size(message)
+            name = message.get("previewShmName")
+            offset = message.get("previewShmOffset", 0)
+            if (not isinstance(name, str) or not name or len(name) > 128
+                    or type(offset) is not int or offset < 0):
+                raise ValueError("Descripteur mémoire partagée invalide")
+            return
         if message.get("previewFormat") == "rgba" and "frame" not in message:
             preview_size(message)
             return

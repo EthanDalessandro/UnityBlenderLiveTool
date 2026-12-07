@@ -281,6 +281,40 @@ namespace BlenderUnityLive.Editor
             return result;
         }
 
+        /// <summary>Applies a fast-path transform delta using the exact same orientation rules as full sync.</summary>
+        internal static bool TryApplyLiveTransform(LiveLinkRoot root, LiveLinkObject marker, ObjectRecord incoming,
+            string parentId, bool prefab)
+        {
+            if (marker == null || incoming?.position == null || incoming.position.Length != 3 ||
+                incoming.rotation == null || incoming.rotation.Length != 4 ||
+                incoming.scale == null || incoming.scale.Length != 3)
+                return false;
+            Transform t = marker.transform;
+            Transform scopeRoot = ActiveRoot(root);
+            bool includeSelf = IncludeScopeSelf(root);
+            if (includeSelf && t != scopeRoot && string.IsNullOrEmpty(parentId)) return false;
+
+            var position = V3(incoming.position);
+            var rotation = new Quaternion(incoming.rotation[0], incoming.rotation[1], incoming.rotation[2], incoming.rotation[3]).normalized;
+            if (HasDirectOrientation(marker.gameObject)) rotation *= ComponentRotation;
+            bool hasSyncedParent = includeSelf ? (t != scopeRoot && t.parent != null) : (t.parent != null && t.parent != scopeRoot);
+            if (hasSyncedParent && !string.IsNullOrEmpty(parentId) && HasDirectOrientation(t.parent.gameObject))
+            {
+                Quaternion inverse = Quaternion.Inverse(ComponentRotation);
+                position = RotateParentOffset(t.parent.localScale, inverse, position);
+                rotation = inverse * rotation;
+            }
+            var scale = V3(incoming.scale);
+            if (!t.localPosition.Equals(position) || !t.localRotation.Equals(rotation) || !t.localScale.Equals(scale))
+            {
+                t.SetLocalPositionAndRotation(position, rotation);
+                t.localScale = scale;
+                EditorUtility.SetDirty(t);
+                if (!prefab) EditorSceneManager.MarkSceneDirty(root.gameObject.scene);
+            }
+            return true;
+        }
+
         /// <summary>Capture one already-discovered object after an incoming delta.</summary>
         internal static RecordState CaptureObject(LiveLinkRoot root, LiveLinkObject marker, bool includeGeometry = true,
             bool includeMaterials = true, Dictionary<Material, MaterialRecord> materialCache = null)
