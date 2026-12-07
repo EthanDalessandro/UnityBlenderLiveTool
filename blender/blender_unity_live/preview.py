@@ -119,6 +119,8 @@ class CameraPreview:
         self.status = ""
         self.active_handle = None
         self._float_buf = None
+        self._last_frame = None
+        self._overlay_layouts = {}
         self._batch_cache = {}
 
     def ensure_editor_handler(self):
@@ -139,6 +141,7 @@ class CameraPreview:
     def clear(self):
         self.pending = self.texture = self.scene_uid = None
         self._float_buf = None
+        self._last_frame = None
         self.size = (0, 0)
         self.status = ""
         self.active_handle = None
@@ -150,6 +153,7 @@ class CameraPreview:
 
     def shutdown(self):
         self.clear()
+        self._overlay_layouts.clear()
         dummy = bpy.data.images.get(PREVIEW_IMAGE_NAME)
         if dummy is not None and dummy.users == 0:
             bpy.data.images.remove(dummy)
@@ -166,6 +170,7 @@ class CameraPreview:
     def receive(self, scene, message):
         self.subscribe(scene)
         decoded = decode_frame(message)
+        self._last_frame = decoded
         if decoded[0] == "jpg":
             _, width, height, payload = decoded
             try:
@@ -178,6 +183,54 @@ class CameraPreview:
             return
         self.pending = decoded
         self.status = ""
+
+    def get_overlay_layout(self, scene):
+        uid = scene.session_uid
+        layout = self._overlay_layouts.get(uid)
+        if layout is None:
+            settings = scene.bul_settings
+            layout = (
+                settings.preview_overlay_x,
+                settings.preview_overlay_y,
+                settings.preview_overlay_width,
+            )
+            self._overlay_layouts[uid] = layout
+        return layout
+
+    def set_overlay_layout(self, scene, x, y, width):
+        layout = (int(x), int(y), int(width))
+        self._overlay_layouts[scene.session_uid] = layout
+        settings = scene.bul_settings
+        settings.preview_overlay_x = layout[0]
+        settings.preview_overlay_y = layout[1]
+        settings.preview_overlay_width = layout[2]
+
+    def sync_overlay_to_scene(self, scene):
+        if scene is None:
+            return
+        layout = self._overlay_layouts.get(scene.session_uid)
+        if layout is None:
+            return
+        settings = scene.bul_settings
+        if (settings.preview_overlay_x, settings.preview_overlay_y, settings.preview_overlay_width) != layout:
+            settings.preview_overlay_x, settings.preview_overlay_y, settings.preview_overlay_width = layout
+
+    def restore_after_undo(self, scene):
+        self.sync_overlay_to_scene(scene)
+        if (self._last_frame is None or scene is None or scene.session_uid != self.scene_uid
+                or not scene.bul_settings.unity_preview):
+            return
+        fmt, width, height, payload = self._last_frame
+        if fmt == "jpg":
+            try:
+                self._stage_jpg_image(payload)
+                self.pending = ("jpg_ready", width, height, None)
+            except (ValueError, TypeError, RuntimeError) as error:
+                self.pending = None
+                self.status = "Affichage Unity : " + str(error)
+        else:
+            self.pending = self._last_frame
+        tag_preview_areas(getattr(bpy.context, "window_manager", None), scene.bul_settings.preview_mode)
 
     def _stage_jpg_image(self, payload):
         image = bpy.data.images.get(PREVIEW_STREAM_IMAGE_NAME)
@@ -244,19 +297,19 @@ class CameraPreview:
         tex_w, tex_h = self.size
         if tex_w <= 0 or tex_h <= 0:
             return None
-        settings = scene.bul_settings
+        ox, oy, ow = self.get_overlay_layout(scene)
         max_w = min(
             region.width - OVERLAY_MARGIN * 2,
             (region.height - OVERLAY_MARGIN * 2 - OVERLAY_HEADER_HEIGHT) * tex_w / tex_h,
         )
         if max_w < 96:
             return None
-        draw_w = min(int(round(max_w)), max(OVERLAY_MIN_WIDTH, settings.preview_overlay_width))
+        draw_w = min(int(round(max_w)), max(OVERLAY_MIN_WIDTH, ow))
         draw_h = max(1, int(round(draw_w * tex_h / tex_w)))
         max_x = max(OVERLAY_MARGIN, region.width - draw_w - OVERLAY_MARGIN)
         max_y = max(OVERLAY_MARGIN, region.height - draw_h - OVERLAY_HEADER_HEIGHT - OVERLAY_MARGIN)
-        x = max(OVERLAY_MARGIN, min(settings.preview_overlay_x, max_x))
-        y = max(OVERLAY_MARGIN, min(settings.preview_overlay_y, max_y))
+        x = max(OVERLAY_MARGIN, min(ox, max_x))
+        y = max(OVERLAY_MARGIN, min(oy, max_y))
         return x, y, draw_w, draw_h
 
     def hit_test_overlay(self, scene, region, mx, my):

@@ -1540,15 +1540,18 @@ def _undo_changed(*_args):
     if _bridge is not None and _bridge.stream is not None:
         _bridge.restart_stream()
     cleanup_stream_image()
+    preview.restore_after_undo(getattr(bpy.context, "scene", None))
 
 
 @persistent
 def _file_loaded(*_args):
     _stop()
+    preview._overlay_layouts.clear()
 
 
 @persistent
 def _save_pre(*_args):
+    preview.sync_overlay_to_scene(getattr(bpy.context, "scene", None))
     cleanup_stream_image()
 
 
@@ -1609,7 +1612,9 @@ def _timer():
         for window in wm.windows if wm else []:
             for area in window.screen.areas if window.screen else []:
                 if area.type == "VIEW_3D":
-                    area.tag_redraw()
+                    for region in area.regions:
+                        if region.type == "UI":
+                            region.tag_redraw()
         bridge.ui_dirty = False
         bridge.next_redraw = now + .25
     return .005 if active_scene and active_scene.bul_settings.unity_preview else .02
@@ -1684,11 +1689,10 @@ class BUL_OT_preview_interact(bpy.types.Operator):
         rect = preview.overlay_rect(context.scene, context.region)
         if rect is None:
             return {"PASS_THROUGH"}
-        settings = context.scene.bul_settings
         self.handle = handle
         self.start_rect = rect
         self.start_mouse = (event.mouse_region_x, event.mouse_region_y)
-        self.orig_values = (settings.preview_overlay_x, settings.preview_overlay_y, settings.preview_overlay_width)
+        self.orig_values = preview.get_overlay_layout(context.scene)
         preview.active_handle = handle
         if context.window is not None:
             context.window.cursor_modal_set("HAND" if handle == "MOVE" else "SCROLL_XY")
@@ -1701,16 +1705,20 @@ class BUL_OT_preview_interact(bpy.types.Operator):
         region = context.region
         if scene is None or region is None:
             return self._finish(context, {"CANCELLED"})
-        settings = scene.bul_settings
         if event.type == "MOUSEMOVE":
             sx, sy, sw, sh = self.start_rect
             dx = event.mouse_region_x - self.start_mouse[0]
             dy = event.mouse_region_y - self.start_mouse[1]
             if self.handle == "MOVE":
+                _, _, ow = preview.get_overlay_layout(scene)
                 max_x = max(OVERLAY_MARGIN, region.width - sw - OVERLAY_MARGIN)
                 max_y = max(OVERLAY_MARGIN, region.height - sh - OVERLAY_HEADER_HEIGHT - OVERLAY_MARGIN)
-                settings.preview_overlay_x = max(OVERLAY_MARGIN, min(sx + dx, max_x))
-                settings.preview_overlay_y = max(OVERLAY_MARGIN, min(sy + dy, max_y))
+                preview.set_overlay_layout(
+                    scene,
+                    max(OVERLAY_MARGIN, min(sx + dx, max_x)),
+                    max(OVERLAY_MARGIN, min(sy + dy, max_y)),
+                    ow,
+                )
             else:
                 tex_w, tex_h = preview.size
                 aspect = tex_w / max(1, tex_h)
@@ -1739,18 +1747,18 @@ class BUL_OT_preview_interact(bpy.types.Operator):
                 new_h = max(1, int(round(new_w / aspect)))
                 new_x = anchor_x if self.handle in {"BR", "TR"} else anchor_x - new_w
                 new_y = anchor_y if self.handle in {"TL", "TR"} else anchor_y - OVERLAY_HEADER_HEIGHT - new_h
-                settings.preview_overlay_width = new_w
-                settings.preview_overlay_x = max(OVERLAY_MARGIN, new_x)
-                settings.preview_overlay_y = max(OVERLAY_MARGIN, new_y)
+                preview.set_overlay_layout(
+                    scene,
+                    max(OVERLAY_MARGIN, new_x),
+                    max(OVERLAY_MARGIN, new_y),
+                    new_w,
+                )
             tag_preview_areas(context.window_manager, "VIEWPORT")
             return {"RUNNING_MODAL"}
         if event.type == "LEFTMOUSE" and event.value == "RELEASE":
             return self._finish(context, {"FINISHED"})
         if event.type in {"RIGHTMOUSE", "ESC"} and event.value == "PRESS":
-            ox, oy, ow = self.orig_values
-            settings.preview_overlay_x = ox
-            settings.preview_overlay_y = oy
-            settings.preview_overlay_width = ow
+            preview.set_overlay_layout(scene, *self.orig_values)
             return self._finish(context, {"CANCELLED"})
         return {"RUNNING_MODAL"}
 
