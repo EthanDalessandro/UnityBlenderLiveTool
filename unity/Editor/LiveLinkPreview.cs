@@ -15,7 +15,8 @@ namespace BlenderUnityLive.Editor
     internal static class LiveLinkPreview
     {
         static readonly Quaternion ComponentRotation = Quaternion.Euler(90, 0, 0);
-        const long RawBytesPerSecond = 256L * 1024 * 1024;
+        // Loopback TCP easily sustains raw RGBA frames without paying JPEG encode + next-tick PumpEncoding latency.
+        const long RawBytesPerSecond = 1024L * 1024 * 1024;
         const int SynchronousFps = 15;
         const int ReadbackFailureLimit = 2;
         const double ReadbackRetryDelay = 2;

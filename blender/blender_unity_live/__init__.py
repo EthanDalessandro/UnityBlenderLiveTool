@@ -959,8 +959,9 @@ class Bridge:
             self.queue_sync(dict(self.envelope("sync"), full=False, objects=changed, deleted=[], modal=modal))
             self.baseline.update(baseline)
             self.modal_active = modal
-        else:
-            self.change_stamp = None
+            return True
+        self.change_stamp = None
+        return False
 
     def _active_view_3d(self, scene):
         wm = getattr(bpy.context, "window_manager", None)
@@ -1599,7 +1600,14 @@ def _timer():
     try:
         bridge.network()
         now = time.monotonic()
-        if bridge.stream is not None or bridge.full or now - bridge.last_tick >= 1 / max(1, scene.bul_settings.rate):
+        if bridge.stream is not None or bridge.full:
+            bridge.last_tick = now
+            bridge.sync()
+        elif (scene.bul_settings.unity_preview and bridge.transform_updates
+              and not _dirty_objects and not _dirty_data and not _all_geometry_dirty):
+            # Send transform deltas right away without scanning the whole scene via collect().
+            bridge.sync_preview_transforms(scene, now)
+        elif now - bridge.last_tick >= 1 / max(1, scene.bul_settings.rate):
             bridge.last_tick = now
             bridge.sync()
         elif scene.bul_settings.unity_preview:
