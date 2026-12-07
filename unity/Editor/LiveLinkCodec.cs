@@ -236,6 +236,7 @@ namespace BlenderUnityLive.Editor
                 if (!generated.TryGetComponent<Camera>(out var copy))
                     copy = Undo.AddComponent<Camera>(generated);
                 if (copy != null) EditorUtility.CopySerialized(camera, copy);
+                DestroyDependentComponent(go, "UniversalAdditionalCameraData");
                 Undo.DestroyObjectImmediate(camera);
             }
             if (light != null)
@@ -243,9 +244,17 @@ namespace BlenderUnityLive.Editor
                 if (!generated.TryGetComponent<Light>(out var copy))
                     copy = Undo.AddComponent<Light>(generated);
                 if (copy != null) EditorUtility.CopySerialized(light, copy);
+                DestroyDependentComponent(go, "UniversalAdditionalLightData");
                 Undo.DestroyObjectImmediate(light);
             }
             EditorSceneManager.MarkSceneDirty(go.scene);
+        }
+
+        static void DestroyDependentComponent(GameObject go, string typeName)
+        {
+            foreach (Component comp in go.GetComponents<Component>())
+                if (comp != null && comp.GetType().Name == typeName)
+                    Undo.DestroyObjectImmediate(comp);
         }
 
         static GameObject ComponentObject(GameObject parent, bool create, bool undo = false)

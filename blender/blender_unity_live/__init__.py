@@ -1246,19 +1246,6 @@ class Bridge:
                                   for ident, fields in changed_fields.items()))
         records = []
         for original in originals:
-            if phase == "layout":
-                self.incoming_stream = {
-                    "shared_meshes": {},
-                    "incoming_ids": incoming_ids,
-                    "delete_ids": delete_ids,
-                    "changed_fields": changed_fields,
-                    "initial_add": initial_add,
-                    "total": message.get("meshTotal", 0),
-                    "count": 0,
-                }
-                self.status(f"Réception · 0/{self.incoming_stream['total']} · {self.peer_name}")
-                self.ui_dirty = True
-                return
             if initial_unity:
                 records.append(original)
                 continue
