@@ -356,6 +356,8 @@ namespace BlenderUnityLive.Editor
             PrefabStage stage = PrefabStageUtility.GetCurrentPrefabStage();
             Scene target = stage != null ? stage.scene : SceneManager.GetActiveScene();
             if (Root == null || Root.gameObject.scene != target) throw new InvalidOperationException("La cible liée n'est plus active.");
+            if (stage == null && PrefabUtility.IsPartOfPrefabInstance(Root))
+                throw new InvalidOperationException("La racine liée est devenue une instance de Prefab. Ouvrir le Prefab pour le modifier ou décompacter l'instance.");
             if (stage != null && Root != GetPrefabRoot(stage)) throw new InvalidOperationException("Le prefab lié n'est plus ouvert.");
             Transform t = Root.transform;
             if (t.parent != null || !(stage != null ? ValidPrefabTransform(stage) : IsCanonicalTransform(t)))
