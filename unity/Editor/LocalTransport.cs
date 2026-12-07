@@ -46,6 +46,7 @@ namespace BlenderUnityLive.Editor
 
         PreviewPacket latestPreview;
         SyncMessage latestLiveTransform;
+        internal Action OnWakeNeeded;
         readonly object clientLock = new object();
         readonly UTF8Encoding encoding = new UTF8Encoding(false, true);
         TcpListener listener;
@@ -128,10 +129,13 @@ namespace BlenderUnityLive.Editor
             if (message.type == "live_transform")
             {
                 Interlocked.Exchange(ref latestLiveTransform, message);
+                OnWakeNeeded?.Invoke();
                 return;
             }
             Interlocked.Add(ref incomingBytes, count);
             incoming.Enqueue(new Incoming(EventKind.Message, message, count));
+            if (message.type == "preview_camera" || message.type == "sync")
+                OnWakeNeeded?.Invoke();
         }
 
         void ClearOutgoing()

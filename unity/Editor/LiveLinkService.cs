@@ -4,6 +4,8 @@ using System.IO;
 using System.Linq;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Threading;
 using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
@@ -383,12 +385,46 @@ namespace BlenderUnityLive.Editor
             if (CanListenInCurrentContext()) Listen();
         }
 
+        static int wakePending;
+        static IntPtr editorHwnd;
+        static uint mainThreadId;
+
+        [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+        [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll")] static extern bool EnumThreadWindows(uint dwThreadId, EnumWindowsProc lpfn, IntPtr lParam);
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
+        delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        static void RefreshEditorHwnd()
+        {
+            if (Application.platform != RuntimePlatform.WindowsEditor) return;
+            if (mainThreadId == 0) mainThreadId = GetCurrentThreadId();
+            if (editorHwnd != IntPtr.Zero && IsWindowVisible(editorHwnd)) return;
+            IntPtr found = IntPtr.Zero;
+            EnumThreadWindows(mainThreadId, (hWnd, _) =>
+            {
+                if (!IsWindowVisible(hWnd)) return true;
+                found = hWnd;
+                return false;
+            }, IntPtr.Zero);
+            if (found != IntPtr.Zero) editorHwnd = found;
+        }
+
+        static void WakeEditorFromTransport()
+        {
+            IntPtr hwnd = editorHwnd;
+            if (hwnd == IntPtr.Zero || !LiveLinkPreview.IsEnabled || EditorApplication.isFocused) return;
+            if (Interlocked.Exchange(ref wakePending, 1) != 0) return;
+            PostMessage(hwnd, 0 /* WM_NULL */, IntPtr.Zero, IntPtr.Zero);
+        }
+
         static void Listen()
         {
             if (transport != null) return;
             try
             {
                 var candidate = new LocalTransport();
+                candidate.OnWakeNeeded = WakeEditorFromTransport;
                 try { candidate.Start(port); }
                 catch { candidate.Dispose(); throw; }
                 transport = candidate;
@@ -891,6 +927,8 @@ namespace BlenderUnityLive.Editor
         static void Tick()
         {
             if (EditorApplication.isPlayingOrWillChangePlaymode || EditorApplication.isCompiling) return;
+            Interlocked.Exchange(ref wakePending, 0);
+            RefreshEditorHwnd();
             double now = EditorApplication.timeSinceStartup;
             pendingImmediatePreview = false;
             if (autoSavePausedStage != null && now >= resumeAutoSaveAt) ResumePrefabAutoSave();
