@@ -985,6 +985,8 @@ namespace BlenderUnityLive.Editor
                 }
                 if (activeGestureGroup >= 0 && now - lastGestureTick >= 0.4)
                     FinalizeGesture();
+                if (transport.TryTakeLiveTransform(out var liveTransform))
+                    ApplyLiveTransform(liveTransform, now);
                 int handled = 0;
                 while (handled++ < 16 && transport.TryRead(out var incoming))
                 {
@@ -1043,8 +1045,6 @@ namespace BlenderUnityLive.Editor
                             throw new ArgumentException("Import incomplet : tous les maillages annoncés doivent être reçus.");
                         SyncMessage layout = streaming.PrefabLayout;
                         streaming = null;
-            outgoingStream = null;
-            peerBinaryMesh = false;
                         if (layout != null)
                         {
                             layout.phase = null;
@@ -1145,8 +1145,6 @@ namespace BlenderUnityLive.Editor
                         }
                     }
                 }
-                if (transport.TryTakeLiveTransform(out var liveTransform))
-                    ApplyLiveTransform(liveTransform, now);
                 if (pendingImmediatePreview)
                 {
                     pendingImmediatePreview = false;

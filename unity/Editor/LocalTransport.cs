@@ -132,6 +132,9 @@ namespace BlenderUnityLive.Editor
                 OnWakeNeeded?.Invoke();
                 return;
             }
+            if (message.type == "sync")
+                // Any live_transform received before an authoritative sync in the TCP stream is obsolete.
+                Interlocked.Exchange(ref latestLiveTransform, null);
             Interlocked.Add(ref incomingBytes, count);
             incoming.Enqueue(new Incoming(EventKind.Message, message, count));
             if (message.type == "preview_camera" || message.type == "sync")
