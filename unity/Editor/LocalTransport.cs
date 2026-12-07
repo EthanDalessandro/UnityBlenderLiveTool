@@ -45,6 +45,7 @@ namespace BlenderUnityLive.Editor
         }
 
         PreviewPacket latestPreview;
+        SyncMessage latestLiveTransform;
         readonly object clientLock = new object();
         readonly UTF8Encoding encoding = new UTF8Encoding(false, true);
         TcpListener listener;
@@ -71,6 +72,12 @@ namespace BlenderUnityLive.Editor
             if (!incoming.TryDequeue(out message)) return false;
             Interlocked.Add(ref incomingBytes, -message.Bytes);
             return true;
+        }
+
+        internal bool TryTakeLiveTransform(out SyncMessage message)
+        {
+            message = Interlocked.Exchange(ref latestLiveTransform, null);
+            return message != null;
         }
 
         internal void Send(string message)
@@ -118,6 +125,11 @@ namespace BlenderUnityLive.Editor
             // JsonUtility supports background deserialization of these plain data classes.
             var message = LiveLinkJson.Parse(encoding.GetString(frame.GetBuffer(), 0, count));
             message.arrived = arrived;
+            if (message.type == "live_transform")
+            {
+                Interlocked.Exchange(ref latestLiveTransform, message);
+                return;
+            }
             Interlocked.Add(ref incomingBytes, count);
             incoming.Enqueue(new Incoming(EventKind.Message, message, count));
         }
@@ -242,6 +254,7 @@ namespace BlenderUnityLive.Editor
             try { listener?.Stop(); } catch (SocketException) { }
             worker?.Join(2500);
             while (incoming.TryDequeue(out _)) { }
+            Interlocked.Exchange(ref latestLiveTransform, null);
             ClearOutgoing();
         }
     }

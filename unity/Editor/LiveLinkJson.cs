@@ -30,7 +30,7 @@ namespace BlenderUnityLive.Editor
                 {
                     var properties = scanner.Properties(entries[i].Start, out _);
                     if (!properties.ContainsKey("id")) throw new ArgumentException("Identité objet absente.");
-                    if (!geometry)
+                    if (!geometry && message.type != "live_transform")
                         foreach (string field in new[] { "name", "kind", "parentId", "position", "rotation", "scale", "visible" })
                             if (!properties.ContainsKey(field)) throw new ArgumentException("Champ objet absent : " + field);
                     ObjectRecord record = message.objects[i];

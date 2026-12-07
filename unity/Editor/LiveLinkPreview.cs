@@ -109,10 +109,11 @@ namespace BlenderUnityLive.Editor
         static float Milliseconds(long from, long to) =>
             from == 0 || to < from ? 0f : (float)((to - from) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
 
-        /// <summary>Remembers the oldest applied Blender change until a rendered frame carries it back.</summary>
-        internal static void NoteRemoteChange(SyncMessage message)
+        /// <summary>Remembers the applied Blender change until a rendered frame carries it back.</summary>
+        internal static void NoteRemoteChange(SyncMessage message, bool overwrite = false)
         {
-            if (!enabled || message == null || !(message.stamp > 0) || double.IsInfinity(message.stamp) || pendingTiming.Stamp > 0) return;
+            if (!enabled || message == null || !(message.stamp > 0) || double.IsInfinity(message.stamp)) return;
+            if (!overwrite && pendingTiming.Stamp > 0) return;
             long applied = System.Diagnostics.Stopwatch.GetTimestamp();
             pendingTiming = new FrameTiming(message.stamp, Milliseconds(message.arrived, applied), applied);
         }

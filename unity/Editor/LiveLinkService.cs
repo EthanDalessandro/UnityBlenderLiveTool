@@ -305,6 +305,56 @@ namespace BlenderUnityLive.Editor
             return Root;
         }
 
+        static void ApplyLiveTransform(SyncMessage message, double now)
+        {
+            if (!hello || !HasSnapshot || import != null || streaming != null || message == null ||
+                message.protocol != 1 || message.source != "blender" || message.session != remoteSession ||
+                pendingMessage != null || rejectedScene != null)
+                return;
+            ObjectRecord[] records = message.objects;
+            if (records == null || records.Length == 0) return;
+
+            bool prefab = IsInPrefabMode;
+            if (prefab)
+            {
+                bool continueGesture = activeGestureGroup >= 0 && (message.modal || now - lastGestureTick < 0.4);
+                if (!continueGesture && activeGestureGroup >= 0) FinalizeGesture();
+                BeginOrContinueGesture(message.modal, now);
+            }
+
+            bool appliedAny = false;
+            foreach (var incoming in records)
+            {
+                if (incoming == null || string.IsNullOrEmpty(incoming.id) ||
+                    !baseline.TryGetValue(incoming.id, out var state) || state.Marker == null)
+                    continue;
+                Transform tr = state.Marker.transform;
+                if (prefab) RecordGestureStartTransform(tr);
+                if (incoming.position != null && incoming.position.Length == 3)
+                {
+                    tr.localPosition = new Vector3(incoming.position[0], incoming.position[1], incoming.position[2]);
+                    state.Record.position = incoming.position;
+                }
+                if (incoming.rotation != null && incoming.rotation.Length == 4)
+                {
+                    tr.localRotation = new Quaternion(incoming.rotation[0], incoming.rotation[1], incoming.rotation[2], incoming.rotation[3]);
+                    state.Record.rotation = incoming.rotation;
+                }
+                if (incoming.scale != null && incoming.scale.Length == 3)
+                {
+                    tr.localScale = new Vector3(incoming.scale[0], incoming.scale[1], incoming.scale[2]);
+                    state.Record.scale = incoming.scale;
+                }
+                appliedAny = true;
+            }
+            if (!appliedAny) return;
+            lastRemoteActivity = now;
+            LiveLinkPreview.NoteRemoteChange(message, overwrite: true);
+            pendingImmediatePreview = true;
+            if (!LiveLinkPreview.IsEnabled || EditorApplication.isFocused)
+                SceneView.RepaintAll();
+        }
+
         static void ValidateRoot()
         {
             PrefabStage stage = PrefabStageUtility.GetCurrentPrefabStage();
@@ -1032,6 +1082,8 @@ namespace BlenderUnityLive.Editor
                         }
                     }
                 }
+                if (transport.TryTakeLiveTransform(out var liveTransform))
+                    ApplyLiveTransform(liveTransform, now);
                 if (pendingImmediatePreview)
                 {
                     pendingImmediatePreview = false;

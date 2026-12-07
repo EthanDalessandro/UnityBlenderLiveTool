@@ -456,6 +456,7 @@ class Bridge:
         self.geometry = {}
         self.materials = {}
         self.transform_updates = {}
+        self.live_baseline = {}
         self.next_transform = 0
         self.full = True
         self.port = scene.bul_settings.port
@@ -512,6 +513,7 @@ class Bridge:
         self.active_viewport_ptr = 0
         self.latest_preview = None
         self.transform_updates.clear()
+        self.live_baseline.clear()
         self.modal_active = False
         if preview.scene_uid == self.scene_uid:
             preview.clear()
@@ -597,6 +599,7 @@ class Bridge:
             self.pending.clear()
             self.pending_fields.clear()
             self.baseline.clear()
+            self.live_baseline.clear()
             self.geometry.clear()
             self.materials.clear()
         self.unsent = list(self.pending)
@@ -895,6 +898,7 @@ class Bridge:
         geometry_allowed = self.full or now >= self.next_geometry
         changed, deleted = self.collect(force=self.full, geometry_allowed=geometry_allowed)
         self.transform_updates.clear()
+        self.live_baseline.clear()
         modal = _has_scene_modal_operator()
         if changed or deleted or self.full or (self.modal_active and not modal):
             message = self.envelope("sync")
@@ -921,15 +925,13 @@ class Bridge:
                 self.next_geometry = finished + max(0.08, min(0.5, elapsed * 4.0))
 
     def sync_preview_transforms(self, scene, now):
-        if (not self.transform_updates or now < self.next_transform or not self.ready or self.full
+        if (not self.transform_updates or not self.ready or self.full
                 or self.awaiting_unity_init or self.stream is not None or self.stream_end
-                or self.outgoing or self.unsent or len(self.pending) >= PREVIEW_SYNC_WINDOW
-                or _unit(scene) != self.last_unit):
-            return
-        self.next_transform = now + 1 / scene.bul_settings.preview_fps
+                or self.outgoing or _unit(scene) != self.last_unit):
+            return False
         updates, self.transform_updates = self.transform_updates, {}
         graph = bpy.context.evaluated_depsgraph_get()
-        changed, baseline = [], {}
+        changed = []
         for ident, name in updates.items():
             obj = scene.objects.get(name)
             previous = self.baseline.get(ident)
@@ -948,16 +950,18 @@ class Bridge:
             if parent_ident != previous["parentId"]:
                 continue
             transform = _object_transform(obj, parent, graph, self.last_unit)
-            fields = [key for key, value in transform.items() if value != previous[key]]
-            if not fields:
+            last_sent = self.live_baseline.get(ident) or previous
+            if (transform["position"] == last_sent["position"]
+                    and transform["rotation"] == last_sent["rotation"]
+                    and transform["scale"] == last_sent["scale"]):
                 continue
-            baseline[ident] = dict(previous, **transform)
-            changed.append(dict(transform, id=ident, name=previous["name"], kind=previous["kind"],
-                                parentId=previous["parentId"], visible=previous["visible"], fields=fields))
+            self.live_baseline[ident] = transform
+            changed.append(dict(transform, id=ident))
         if changed:
             modal = _has_scene_modal_operator()
-            self.queue_sync(dict(self.envelope("sync"), full=False, objects=changed, deleted=[], modal=modal))
-            self.baseline.update(baseline)
+            stamp = self.change_stamp if self.change_stamp is not None else _stamp()
+            self.change_stamp = None
+            self.queue(dict(self.envelope("live_transform"), objects=changed, modal=modal, stamp=stamp))
             self.modal_active = modal
             return True
         self.change_stamp = None
@@ -1607,6 +1611,10 @@ def _timer():
               and not _dirty_objects and not _dirty_data and not _all_geometry_dirty):
             # Send transform deltas right away without scanning the whole scene via collect().
             bridge.sync_preview_transforms(scene, now)
+        elif (scene.bul_settings.unity_preview and _has_scene_modal_operator()
+              and not _dirty_objects and not _dirty_data and not _all_geometry_dirty):
+            # Defer full-scene collect() while a modal transform gesture is active.
+            pass
         elif now - bridge.last_tick >= 1 / max(1, scene.bul_settings.rate):
             bridge.last_tick = now
             bridge.sync()
