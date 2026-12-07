@@ -186,6 +186,41 @@ namespace BlenderUnityLive.Editor
             return entry.Record;
         }
 
+        /// <summary>Reads a temporary baked mesh without retaining it in the cache.</summary>
+        internal static MeshRecord ReadTransient(Mesh mesh, string objectName, out string signature)
+        {
+            if (mesh == null) { signature = "empty-mesh"; return Empty; }
+            try
+            {
+                vertices.Clear(); normals.Clear(); uv.Clear();
+                mesh.GetVertices(vertices); mesh.GetNormals(normals); mesh.GetUVs(0, uv);
+                int count = mesh.subMeshCount;
+                var subs = new SubmeshRecord[count];
+                for (int i = 0; i < count; i++)
+                {
+                    if (mesh.GetTopology(i) != MeshTopology.Triangles)
+                    {
+                        string label = string.IsNullOrEmpty(objectName) ? mesh.name : objectName;
+                        UnityEngine.Debug.LogWarning("Blender Unity Live : seuls les sous-maillages triangulés sont liés (« " + label + " »). Exporté comme maillage vide.");
+                        signature = "empty-mesh";
+                        return Empty;
+                    }
+                    triangles.Clear(); mesh.GetTriangles(triangles, i);
+                    subs[i] = new SubmeshRecord { triangles = triangles.ToArray() };
+                }
+                var record = new MeshRecord
+                {
+                    vertices = Flatten(vertices),
+                    normals = Flatten(normals),
+                    uv = Flatten(uv),
+                    submeshes = subs
+                };
+                signature = Fingerprint(record);
+                return record;
+            }
+            finally { TrimScratch(); }
+        }
+
         /// <summary>
         /// Seed a mesh just applied by the importer without reading its vertices
         /// back from Unity. Arrays must not be mutated after this call.

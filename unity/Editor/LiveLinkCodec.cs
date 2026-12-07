@@ -104,7 +104,7 @@ namespace BlenderUnityLive.Editor
 
         static int EnsureReadableMeshesCore(IEnumerable<Transform> startTransforms, bool prefab)
         {
-            var filters = new List<MeshFilter>();
+            var targets = new List<(string name, Mesh mesh)>();
             var stack = new Stack<Transform>();
             foreach (Transform t in startTransforms)
                 if (t != null) stack.Push(t);
@@ -116,10 +116,13 @@ namespace BlenderUnityLive.Editor
             {
                 Transform current = stack.Pop();
                 if (current.TryGetComponent<LiveLinkGenerated>(out _) || IsProtectedBranch(current, prefab)) continue;
-                if (current.TryGetComponent<MeshFilter>(out var filter) && filter.sharedMesh != null && !filter.sharedMesh.isReadable)
+                Mesh mesh = null;
+                if (current.TryGetComponent<MeshFilter>(out var filter)) mesh = filter.sharedMesh;
+                else if (current.TryGetComponent<SkinnedMeshRenderer>(out var skinned)) mesh = skinned.sharedMesh;
+                if (mesh != null && !mesh.isReadable)
                 {
-                    filters.Add(filter);
-                    string assetPath = AssetDatabase.GetAssetPath(filter.sharedMesh);
+                    targets.Add((current.gameObject.name, mesh));
+                    string assetPath = AssetDatabase.GetAssetPath(mesh);
                     if (!string.IsNullOrEmpty(assetPath) && assetPath.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase) &&
                         seenPaths.Add(assetPath) && AssetImporter.GetAtPath(assetPath) is ModelImporter importer && !importer.isReadable)
                         importersToEnable.Add(importer);
@@ -149,13 +152,13 @@ namespace BlenderUnityLive.Editor
             }
 
             var unfixable = new List<string>();
-            foreach (MeshFilter filter in filters)
+            foreach (var (name, mesh) in targets)
             {
-                if (filter == null || filter.sharedMesh == null) continue;
-                if (!filter.sharedMesh.isReadable)
-                    unfixable.Add(filter.gameObject.name);
+                if (mesh == null) continue;
+                if (!mesh.isReadable)
+                    unfixable.Add(name);
                 else
-                    LiveLinkMeshCache.Invalidate(filter.sharedMesh);
+                    LiveLinkMeshCache.Invalidate(mesh);
             }
 
             if (unfixable.Count > 0)
@@ -334,6 +337,8 @@ namespace BlenderUnityLive.Editor
             GameObject go = marker.gameObject;
             Transform t = marker.transform;
             go.TryGetComponent<MeshFilter>(out var filter);
+            SkinnedMeshRenderer skinned = filter == null ? go.GetComponent<SkinnedMeshRenderer>() : null;
+            bool hasMesh = filter != null || skinned != null;
             GameObject componentObject = ComponentObject(go, false);
             Camera camera = null;
             Light light = null;
@@ -342,7 +347,7 @@ namespace BlenderUnityLive.Editor
                 componentObject.TryGetComponent(out camera);
                 componentObject.TryGetComponent(out light);
             }
-            bool direct = filter == null && HasDirectOrientation(go);
+            bool direct = !hasMesh && HasDirectOrientation(go);
             if (direct)
             {
                 go.TryGetComponent(out camera);
@@ -363,7 +368,7 @@ namespace BlenderUnityLive.Editor
             var record = new ObjectRecord
             {
                 id = marker.id, name = go.name,
-                kind = filter != null ? "MESH" : camera != null ? "CAMERA" : light != null ? "LIGHT" : "EMPTY",
+                kind = hasMesh ? "MESH" : camera != null ? "CAMERA" : light != null ? "LIGHT" : "EMPTY",
                 parentId = parent != null ? parent.id : "",
                 position = Vector(position), rotation = QuaternionArray(rotation), scale = Vector(t.localScale),
                 visible = go.activeSelf
@@ -381,12 +386,28 @@ namespace BlenderUnityLive.Editor
                 range = SanitizeFloat(light.range, 10f), spotAngle = SanitizeFloat(light.spotAngle, 45f)
             };
             string geometry = "";
-            if (filter != null)
+            if (hasMesh)
             {
-                if (includeGeometry) record.mesh = LiveLinkMeshCache.Get(filter.sharedMesh, go.name, out geometry);
+                if (includeGeometry)
+                {
+                    if (filter != null)
+                        record.mesh = LiveLinkMeshCache.Get(filter.sharedMesh, go.name, out geometry);
+                    else if (skinned.sharedMesh != null)
+                    {
+                        var baked = new Mesh { hideFlags = HideFlags.HideAndDontSave };
+                        try
+                        {
+                            skinned.BakeMesh(baked, false);
+                            record.mesh = LiveLinkMeshCache.ReadTransient(baked, go.name, out geometry);
+                        }
+                        finally { Object.DestroyImmediate(baked); }
+                    }
+                    else
+                        record.mesh = LiveLinkMeshCache.Get(null, go.name, out geometry);
+                }
                 if (includeMaterials)
                 {
-                    go.TryGetComponent<MeshRenderer>(out var renderer);
+                    Renderer renderer = filter != null ? (Renderer)go.GetComponent<MeshRenderer>() : skinned;
                     record.materials = ExportMaterials(renderer != null ? renderer.sharedMaterials : Array.Empty<Material>(), materialCache);
                 }
             }
