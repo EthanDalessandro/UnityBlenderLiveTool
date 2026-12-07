@@ -10,6 +10,43 @@ namespace BlenderUnityLive.Editor
         const int MaxFloats = 6_000_000;
         const int MaxIndexBytes = 48 * 1024 * 1024;
 
+        internal static string Encode(MeshRecord mesh)
+        {
+            if (mesh == null || !BitConverter.IsLittleEndian) return null;
+            float[] vertices = mesh.vertices ?? Array.Empty<float>();
+            float[] normals = mesh.normals ?? Array.Empty<float>();
+            float[] uv = mesh.uv ?? Array.Empty<float>();
+            SubmeshRecord[] submeshes = mesh.submeshes ?? Array.Empty<SubmeshRecord>();
+            using var stream = new MemoryStream();
+            using (var deflate = new DeflateStream(stream, CompressionLevel.Fastest, leaveOpen: true))
+            using (var writer = new BinaryWriter(deflate))
+            {
+                writer.Write(vertices.Length);
+                writer.Write(normals.Length);
+                writer.Write(uv.Length);
+                writer.Write(submeshes.Length);
+                WriteValues(writer, vertices);
+                WriteValues(writer, normals);
+                WriteValues(writer, uv);
+                foreach (var submesh in submeshes)
+                {
+                    int[] triangles = submesh?.triangles ?? Array.Empty<int>();
+                    writer.Write(triangles.Length);
+                    WriteValues(writer, triangles);
+                }
+            }
+            return Convert.ToBase64String(stream.GetBuffer(), 0, checked((int)stream.Length));
+        }
+
+        static void WriteValues(BinaryWriter writer, Array values)
+        {
+            if (values == null || values.Length == 0) return;
+            int size = checked(values.Length * 4);
+            var bytes = new byte[size];
+            Buffer.BlockCopy(values, 0, bytes, 0, size);
+            writer.Write(bytes, 0, size);
+        }
+
         internal static MeshRecord Decode(string encoded, ref int budget)
         {
             if (string.IsNullOrEmpty(encoded) || encoded.Length > LocalTransport.MaxFrameBytes || !BitConverter.IsLittleEndian)

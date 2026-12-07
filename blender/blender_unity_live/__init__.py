@@ -429,6 +429,7 @@ class Bridge:
         self.excluded_ids = set()
         self.stream = None
         self.stream_end = 0
+        self.incoming_stream = None
         self.preview_request = None
         self.preview_camera_supported = False
         self.last_preview_camera = None
@@ -465,6 +466,7 @@ class Bridge:
         self.next_redraw = 0
         self.preview_dirty = False
         self.latest_preview = None
+        self.incoming_stream = None
         self.modal_active = False
         self.change_stamp = None
 
@@ -512,6 +514,7 @@ class Bridge:
         self.viewport_fingerprints.clear()
         self.active_viewport_ptr = 0
         self.latest_preview = None
+        self.incoming_stream = None
         self.transform_updates.clear()
         self.live_baseline.clear()
         self.modal_active = False
@@ -596,6 +599,7 @@ class Bridge:
             self.excluded_ids.clear()
             self.stream = None
             self.stream_end = 0
+            self.incoming_stream = None
             self.pending.clear()
             self.pending_fields.clear()
             self.baseline.clear()
@@ -651,7 +655,7 @@ class Bridge:
             col = self._sync_collection()
             scene_name = f"{scene.name} · {col.name}" if col is not None else scene.name
             hello = self.envelope("hello")
-            hello.update(live=1, progressive=1, unityInit=1, sceneId=self.scene_id, sceneName=scene_name,
+            hello.update(live=1, progressive=1, binaryMesh=1, unityInit=1, sceneId=self.scene_id, sceneName=scene_name,
                          resume=self.peer_session is not None, received=self.remote_revision)
             if self.peer_session is not None:
                 hello["resumeSession"] = self.peer_session
@@ -1178,6 +1182,50 @@ class Bridge:
         global _applying, _all_geometry_dirty
         initial_unity = self.awaiting_unity_init
         initial_add = initial_unity and self.awaiting_unity_add
+        phase = message.get("phase")
+        if phase == "geometry":
+            if not initial_unity or self.incoming_stream is None:
+                raise ValueError("Lot de géométrie Unity inattendu")
+            ids = self.objects()
+            by_id = {ident: obj for obj, ident in ids.items()}
+            unit = _unit(self.scene)
+            stream = self.incoming_stream
+            _applying = True
+            try:
+                for record in message.get("objects", []):
+                    ident = record["id"]
+                    obj = by_id.get(ident)
+                    if obj is None:
+                        continue
+                    _ensure_object_mode(obj)
+                    _apply_payload(obj, record, unit, shared_meshes=stream["shared_meshes"])
+                    _dirty_objects.add(obj.as_pointer())
+                    fields = stream["changed_fields"].setdefault(ident, set())
+                    fields.update(key for key, value in record.items() if value is not None)
+                    stream["count"] += 1
+            finally:
+                _applying = False
+            total = stream["total"]
+            self.status(f"Réception · {stream['count']}/{total} · {self.peer_name}")
+            self.ui_dirty = True
+            return
+        if phase == "complete":
+            if not initial_unity or self.incoming_stream is None:
+                raise ValueError("Fin d'import Unity inattendue")
+            stream = self.incoming_stream
+            self.incoming_stream = None
+            ids = self.objects()
+            by_id = {ident: obj for obj, ident in ids.items()}
+            if stream["initial_add"]:
+                self.excluded_ids = set(by_id) - stream["incoming_ids"]
+            else:
+                self.excluded_ids.clear()
+            self.collect(suppress_ids=stream["delete_ids"], suppress_fields=stream["changed_fields"])
+            self.awaiting_unity_init = False
+            self.awaiting_unity_add = False
+            self.status("Synchronisé · " + self.peer_name)
+            self.ui_dirty = True
+            return
         if initial_unity and not initial_add and not message.get("full"):
             raise ValueError("Attente de la scène initiale Unity")
         if initial_add and message.get("full"):
@@ -1198,6 +1246,19 @@ class Bridge:
                                   for ident, fields in changed_fields.items()))
         records = []
         for original in originals:
+            if phase == "layout":
+                self.incoming_stream = {
+                    "shared_meshes": {},
+                    "incoming_ids": incoming_ids,
+                    "delete_ids": delete_ids,
+                    "changed_fields": changed_fields,
+                    "initial_add": initial_add,
+                    "total": message.get("meshTotal", 0),
+                    "count": 0,
+                }
+                self.status(f"Réception · 0/{self.incoming_stream['total']} · {self.peer_name}")
+                self.ui_dirty = True
+                return
             if initial_unity:
                 records.append(original)
                 continue
@@ -1265,8 +1326,7 @@ class Bridge:
             obj = by_id.get(ident)
             if not obj:
                 continue
-            if obj.mode != "OBJECT":
-                raise SyncConflict("Objet en cours d’édition dans Blender : " + obj.name)
+            _ensure_object_mode(obj)
             if len(obj.users_scene) > 1:
                 raise ValueError("Objet partagé entre plusieurs scènes : " + obj.name +
                                  ". Créer une copie propre à cette scène avant la synchronisation.")
@@ -1342,6 +1402,19 @@ class Bridge:
                     ident = record["id"]
                     current = _object_transform(by_id[ident], by_id.get(record.get("parentId")), graph, unit)
                     self.baseline[ident].update((field, current[field]) for field in changed_fields[ident])
+                return
+            if phase == "layout":
+                self.incoming_stream = {
+                    "shared_meshes": {},
+                    "incoming_ids": incoming_ids,
+                    "delete_ids": delete_ids,
+                    "changed_fields": changed_fields,
+                    "initial_add": initial_add,
+                    "total": message.get("meshTotal", 0),
+                    "count": 0,
+                }
+                self.status(f"Réception · 0/{self.incoming_stream['total']} · {self.peer_name}")
+                self.ui_dirty = True
                 return
             if initial_unity:
                 if initial_add:
@@ -1428,8 +1501,30 @@ def _ensure_object(scene, obj, record, target_collection=None):
     return replacement
 
 
-def _apply_payload(obj, record, unit):
+def _ensure_object_mode(obj):
+    if obj is None or obj.mode == "OBJECT":
+        return
+    if obj.type == "MESH":
+        obj.update_from_editmode()
+    view_layer = bpy.context.view_layer
+    previous_active = view_layer.objects.active
+    try:
+        view_layer.objects.active = obj
+        bpy.ops.object.mode_set(mode="OBJECT")
+    except RuntimeError as error:
+        raise SyncConflict("Objet en cours d’édition dans Blender : " + obj.name) from error
+    finally:
+        if previous_active is not None and previous_active != obj:
+            try:
+                view_layer.objects.active = previous_active
+            except ReferenceError:
+                pass
+
+
+def _apply_payload(obj, record, unit, shared_meshes=None):
     payload = record.get("mesh")
+    mesh_ref = record.get("meshRef")
+    reused_shared = False
     if payload is not None and obj.type == "MESH":
         vertices = payload["vertices"]
         points = [(vertices[i] / unit, vertices[i + 2] / unit, vertices[i + 1] / unit)
@@ -1469,11 +1564,22 @@ def _apply_payload(obj, record, unit):
         for material in old.materials:
             mesh.materials.append(material)
         obj.data = mesh
+        if shared_meshes is not None and mesh_ref:
+            shared_meshes[mesh_ref] = mesh
         # A Unity mesh already includes evaluated deformation/modifiers.
         obj.modifiers.clear()
         if old.users == 0:
             bpy.data.meshes.remove(old)
+    elif payload is None and shared_meshes is not None and mesh_ref in shared_meshes and obj.type == "MESH":
+        old = obj.data
+        obj.data = shared_meshes[mesh_ref]
+        obj.modifiers.clear()
+        reused_shared = True
+        if old.users == 0:
+            bpy.data.meshes.remove(old)
     if record.get("materials") is not None and obj.type == "MESH":
+        if reused_shared and [_material_record(m) for m in obj.data.materials] == record["materials"]:
+            return
         if obj.data.users > 1 or obj.data.library is not None:
             obj.data = obj.data.copy()
         saved_indices = None

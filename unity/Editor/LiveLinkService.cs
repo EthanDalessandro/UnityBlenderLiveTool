@@ -28,6 +28,8 @@ namespace BlenderUnityLive.Editor
         static LocalTransport transport;
         static LiveLinkCodec.ApplyWork import;
         static LiveLinkCodec.ProgressiveState streaming;
+        static OutgoingStream outgoingStream;
+        static bool peerBinaryMesh;
         static SyncMessage importingMessage;
         static Dictionary<string, RecordState> baseline = new Dictionary<string, RecordState>();
         static Dictionary<string, RecordState> verifyingRestart;
@@ -94,7 +96,23 @@ namespace BlenderUnityLive.Editor
         public static string LastError { get; private set; }
         public static int LinkedCount => baseline.Count;
         public static bool IsImporting => import != null;
-        public static bool IsStreaming => streaming != null;
+        sealed class OutgoingStream
+        {
+            internal readonly List<(RecordState State, MeshRecord Mesh)> Meshes = new List<(RecordState, MeshRecord)>();
+            internal readonly HashSet<string> KnownMeshes = new HashSet<string>();
+            internal readonly bool BinaryMesh;
+            internal int Cursor;
+
+            internal OutgoingStream(Dictionary<string, RecordState> fresh, bool binaryMesh)
+            {
+                BinaryMesh = binaryMesh;
+                foreach (var state in fresh.Values)
+                    if (state.Record.kind == "MESH")
+                        Meshes.Add((state, state.Record.mesh));
+            }
+        }
+
+        public static bool IsStreaming => streaming != null || outgoingStream != null;
         internal static bool IsBusy => EditorApplication.isPlayingOrWillChangePlaymode || EditorApplication.isCompiling || IsImporting || IsStreaming;
         internal static bool IsAwaitingDirection => awaitingDirection;
         internal static bool IsPendingPushFromUnity => pendingPushFromUnity;
@@ -474,6 +492,8 @@ namespace BlenderUnityLive.Editor
         static void ResetHistory()
         {
             streaming = null;
+            outgoingStream = null;
+            peerBinaryMesh = false;
             verifyingRestart = null;
             baseline = new Dictionary<string, RecordState>();
             LiveLinkMeshCache.Clear();
@@ -1023,6 +1043,8 @@ namespace BlenderUnityLive.Editor
                             throw new ArgumentException("Import incomplet : tous les maillages annoncés doivent être reçus.");
                         SyncMessage layout = streaming.PrefabLayout;
                         streaming = null;
+            outgoingStream = null;
+            peerBinaryMesh = false;
                         if (layout != null)
                         {
                             layout.phase = null;
@@ -1090,7 +1112,9 @@ namespace BlenderUnityLive.Editor
                 }
                 if (IsConnected && !HasSnapshot && rejectedScene == null && now - connectedAt > (IsStreaming ? 120 : 30))
                     throw new InvalidOperationException("Aucun lot Blender reçu dans le délai imparti.");
-                if (HasSnapshot && IsConnected && pending == null && now >= nextTick)
+                if (HasSnapshot && IsConnected && pending == null && outgoingStream != null)
+                    PumpOutgoingStream();
+                if (HasSnapshot && IsConnected && pending == null && outgoingStream == null && now >= nextTick)
                 {
                     bool blenderActive = !EditorApplication.isFocused && LiveLinkPreview.IsEnabled && (now - lastRemoteActivity) < 0.5;
                     if (blenderActive)
@@ -1148,6 +1172,8 @@ namespace BlenderUnityLive.Editor
                 else if (streaming != null)
                 {
                     streaming = null;
+            outgoingStream = null;
+            peerBinaryMesh = false;
                     hasHistory = false;
                 }
                 if (activePrefab)
@@ -1236,6 +1262,7 @@ namespace BlenderUnityLive.Editor
             reply.sceneName = TargetName();
             if (previousRoot != Root) ResetHistory();
             PeerName = (message.sceneName ?? "Blender");
+            peerBinaryMesh = message.binaryMesh == 1;
             bool prefab = IsInPrefabMode;
             reply.sceneId = prefab ? Root.prefabAssetGuid : Root.linkId;
 
@@ -1255,7 +1282,57 @@ namespace BlenderUnityLive.Editor
                 SessionState.EraseString(HistoryKeyForRoot());
                 ResetHistory();
                 session = Guid.NewGuid().ToString("N");
+                peerBinaryMesh = message.binaryMesh == 1;
                 var fresh = LiveLinkCodec.Capture(Root, registerMissing: true, recordUndo: prefab);
+                if (message.progressive == 1)
+                {
+                    var stream = new OutgoingStream(fresh, peerBinaryMesh);
+                    var layout = fresh.Values.Select(state =>
+                    {
+                        ObjectRecord r = state.Record;
+                        return new ObjectRecord
+                        {
+                            id = r.id, name = r.name, kind = r.kind, parentId = r.parentId,
+                            position = r.position, rotation = r.rotation, scale = r.scale, visible = r.visible,
+                            light = r.light, camera = r.camera
+                        };
+                    }).ToArray();
+                    var layoutMsg = new SyncMessage
+                    {
+                        session = session, sequence = 1, phase = "layout",
+                        full = replaceBlender, meshTotal = stream.Meshes.Count,
+                        objects = layout, deleted = Array.Empty<string>()
+                    };
+                    string layoutJson = LiveLinkJson.Serialize(layoutMsg);
+                    if (System.Text.Encoding.UTF8.GetByteCount(layoutJson) + 1 > LocalTransport.MaxFrameBytes)
+                    {
+                        LastError = "La hiérarchie Unity dépasse la limite de 64 Mio : cibler un groupe plus petit.";
+                        reply.status = LastError;
+                        rejectedScene = currentSourceScene;
+                        transport.Send(LiveLinkJson.Serialize(reply));
+                        return;
+                    }
+                    foreach (var state in fresh.Values) state.Record.mesh = null;
+                    rejectedScene = confirmedScene = null;
+                    CommitSource();
+                    remoteSession = message.session;
+                    hello = true;
+                    LastError = "";
+                    reply.resume = false;
+                    reply.session = session;
+                    reply.received = 0;
+                    reply.initialSource = replaceBlender ? "unity" : "unity_add";
+                    baseline = fresh;
+                    outgoingStream = stream;
+                    sequence = 1;
+                    pending = layoutJson;
+                    pendingMessage = layoutMsg;
+                    HasSnapshot = true;
+                    hasHistory = true;
+                    transport.Send(LiveLinkJson.Serialize(reply));
+                    transport.Send(pending);
+                    return;
+                }
                 var snapshot = new SyncMessage
                 {
                     session = session,
@@ -1380,6 +1457,8 @@ namespace BlenderUnityLive.Editor
         {
             if (streaming == null) return;
             streaming = null;
+            outgoingStream = null;
+            peerBinaryMesh = false;
             hasHistory = false;
         }
 
@@ -1649,6 +1728,63 @@ namespace BlenderUnityLive.Editor
             importingMessage = null;
         }
 
+        static void PumpOutgoingStream()
+        {
+            if (outgoingStream == null || pending != null) return;
+            if (outgoingStream.Cursor >= outgoingStream.Meshes.Count)
+            {
+                var complete = new SyncMessage
+                {
+                    session = session, sequence = sequence + 1, phase = "complete",
+                    full = false, objects = Array.Empty<ObjectRecord>(), deleted = Array.Empty<string>()
+                };
+                pending = LiveLinkJson.Serialize(complete);
+                pendingMessage = complete;
+                sequence++;
+                outgoingStream = null;
+                transport.Send(pending);
+                return;
+            }
+            var batch = new List<ObjectRecord>();
+            long approxBytes = 0;
+            while (outgoingStream.Cursor < outgoingStream.Meshes.Count && batch.Count < 128 &&
+                   (batch.Count == 0 || approxBytes < 2 * 1024 * 1024))
+            {
+                var (state, mesh) = outgoingStream.Meshes[outgoingStream.Cursor++];
+                ObjectRecord r = state.Record;
+                string meshRef = string.IsNullOrEmpty(state.Geometry) ? r.id : state.Geometry;
+                bool sendGeo = mesh != null && outgoingStream.KnownMeshes.Add(meshRef);
+                string meshData = sendGeo && outgoingStream.BinaryMesh ? ProgressiveMesh.Encode(mesh) : null;
+                var entry = new ObjectRecord
+                {
+                    id = r.id, name = r.name, kind = r.kind, parentId = r.parentId,
+                    position = r.position, rotation = r.rotation, scale = r.scale, visible = r.visible,
+                    meshRef = meshRef,
+                    meshData = meshData,
+                    mesh = sendGeo && meshData == null ? mesh : null,
+                    materials = r.materials
+                };
+                approxBytes += (meshData?.Length ?? 0) + 512;
+                batch.Add(entry);
+            }
+            var msg = new SyncMessage
+            {
+                session = session, sequence = sequence + 1, phase = "geometry",
+                full = false, objects = batch.ToArray(), deleted = Array.Empty<string>()
+            };
+            string serialized = LiveLinkJson.Serialize(msg);
+            if (System.Text.Encoding.UTF8.GetByteCount(serialized) + 1 > LocalTransport.MaxFrameBytes)
+            {
+                outgoingStream = null;
+                Suspend("Un lot de géométrie Unity dépasse 64 Mio : réduire le maillage.", send: true);
+                return;
+            }
+            pending = serialized;
+            pendingMessage = msg;
+            sequence++;
+            transport.Send(pending);
+        }
+
         static void SendChanges()
         {
             var fresh = LiveLinkCodec.Capture(Root, preferredMarker: id => baseline.TryGetValue(id, out var state) ? state.Marker : null);
@@ -1662,13 +1798,16 @@ namespace BlenderUnityLive.Editor
                 if (previous != null && !geometryChanged && !materialsChanged && state.HasSameMetadata(previous)) continue;
                 // Payload omission is intentional: transform edits preserve Blender modifiers/material nodes.
                 ObjectRecord record = state.Record;
+                string meshData = geometryChanged && peerBinaryMesh && record.mesh != null
+                    ? ProgressiveMesh.Encode(record.mesh) : null;
                 changed.Add(new ObjectRecord
                 {
                     id = record.id, name = record.name, kind = record.kind, parentId = record.parentId,
                     position = record.position, rotation = record.rotation, scale = record.scale, visible = record.visible,
                     light = record.light, camera = record.camera,
                     fields = state.ChangedFields(previous, geometryChanged, materialsChanged),
-                    mesh = geometryChanged ? record.mesh : null,
+                    meshData = meshData,
+                    mesh = geometryChanged && meshData == null ? record.mesh : null,
                     materials = materialsChanged ? record.materials : null
                 });
             }

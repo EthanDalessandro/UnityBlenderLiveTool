@@ -42,6 +42,53 @@ def encode_mesh(mesh):
     return base64.b64encode(b"".join(pieces)).decode("ascii")
 
 
+def decode_mesh(encoded):
+    """Exact inverse of encode_mesh / ProgressiveMesh.Encode."""
+    if not isinstance(encoded, str) or not encoded or len(encoded) > MAX_FRAME:
+        raise ValueError("Charge de maillage binaire invalide")
+    raw = base64.b64decode(encoded, validate=True)
+    decoder = zlib.decompressobj(-zlib.MAX_WBITS)
+    data = decoder.decompress(raw, 64 * 1024 * 1024 + 1)
+    if len(data) > 64 * 1024 * 1024 or not decoder.eof or decoder.unused_data or len(data) < 16:
+        raise ValueError("Maillage binaire invalide ou trop volumineux")
+    v_len, n_len, u_len, sub_count = struct.unpack_from("<4I", data, 0)
+    if (v_len > 6_000_000 or n_len > 6_000_000 or u_len > 6_000_000 or sub_count > 256
+            or v_len % 3 != 0 or n_len not in (0, v_len) or u_len not in (0, v_len // 3 * 2)):
+        raise ValueError("En-tête de maillage binaire invalide")
+    offset = 16
+    def take_floats(count):
+        nonlocal offset
+        end = offset + count * 4
+        if end > len(data):
+            raise ValueError("Maillage binaire tronqué")
+        arr = array("f")
+        arr.frombytes(data[offset:end])
+        if sys.byteorder != "little":
+            arr.byteswap()
+        offset = end
+        return list(arr)
+    vertices = take_floats(v_len)
+    normals = take_floats(n_len)
+    uv = take_floats(u_len)
+    submeshes = []
+    for _ in range(sub_count):
+        if offset + 4 > len(data):
+            raise ValueError("Sous-maillage binaire tronqué")
+        (t_len,) = struct.unpack_from("<I", data, offset)
+        offset += 4
+        if t_len % 3 != 0 or offset + t_len * 4 > len(data):
+            raise ValueError("Triangles binaires invalides")
+        arr = array("I")
+        arr.frombytes(data[offset:offset + t_len * 4])
+        if sys.byteorder != "little":
+            arr.byteswap()
+        offset += t_len * 4
+        submeshes.append({"triangles": list(arr)})
+    if offset != len(data):
+        raise ValueError("Données de maillage binaire excédentaires")
+    return {"vertices": vertices, "normals": normals, "uv": uv, "submeshes": submeshes}
+
+
 def encode(message):
     payload = json.dumps(message, separators=(",", ":"), allow_nan=False,
                          ensure_ascii=False).encode("utf-8")
@@ -166,6 +213,11 @@ def validate(message):
         raise ValueError("Message inconnu")
     if "full" in message and type(message["full"]) is not bool:
         raise ValueError("Indicateur de scène complète invalide")
+    phase = message.get("phase")
+    if phase is not None and phase not in {"layout", "geometry", "complete"}:
+        raise ValueError("Phase de synchronisation invalide")
+    if "meshTotal" in message and (type(message["meshTotal"]) is not int or message["meshTotal"] < 0):
+        raise ValueError("Nombre de maillages invalide")
     objects = message.get("objects", [])
     deleted = message.get("deleted", [])
     if not isinstance(objects, list) or len(objects) > MAX_OBJECTS:
@@ -199,6 +251,15 @@ def validate(message):
         _numbers(obj.get("scale"), 3)
         if sum(v * v for v in obj["rotation"]) < 1e-12:
             raise ValueError("Quaternion nul")
+        mesh_data = obj.get("meshData")
+        if mesh_data is not None:
+            if obj.get("mesh") is not None:
+                raise ValueError("Deux charges de maillage présentes")
+            obj["mesh"] = decode_mesh(mesh_data)
+            del obj["meshData"]
+        mesh_ref = obj.get("meshRef")
+        if mesh_ref is not None and (not isinstance(mesh_ref, str) or len(mesh_ref) > 128):
+            raise ValueError("Référence de maillage invalide")
         mesh = obj.get("mesh")
         if mesh is not None:
             if not isinstance(mesh, dict):

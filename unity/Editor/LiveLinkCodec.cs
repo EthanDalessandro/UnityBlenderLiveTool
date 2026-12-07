@@ -233,14 +233,16 @@ namespace BlenderUnityLive.Editor
             GameObject generated = ComponentObject(go, true, undo: true);
             if (camera != null)
             {
-                Camera copy = Undo.AddComponent<Camera>(generated);
-                EditorUtility.CopySerialized(camera, copy);
+                if (!generated.TryGetComponent<Camera>(out var copy))
+                    copy = Undo.AddComponent<Camera>(generated);
+                if (copy != null) EditorUtility.CopySerialized(camera, copy);
                 Undo.DestroyObjectImmediate(camera);
             }
             if (light != null)
             {
-                Light copy = Undo.AddComponent<Light>(generated);
-                EditorUtility.CopySerialized(light, copy);
+                if (!generated.TryGetComponent<Light>(out var copy))
+                    copy = Undo.AddComponent<Light>(generated);
+                if (copy != null) EditorUtility.CopySerialized(light, copy);
                 Undo.DestroyObjectImmediate(light);
             }
             EditorSceneManager.MarkSceneDirty(go.scene);
