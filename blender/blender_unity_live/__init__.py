@@ -841,9 +841,15 @@ class Bridge:
                 next_geometry[ident] = mesh_signature
             # Ignore only fields actually supplied by the peer. A pending local
             # mesh/material edit on the same UUID must survive a transform delta.
+            # Also compare against live_baseline so cancelling a modal transform
+            # still reverts Unity even if the final pose matches self.baseline.
+            live_prev = self.live_baseline.get(ident)
             changed_fields = {
                 key for key, value in metadata.items()
-                if key != "id" and key not in suppressed and value != (previous or {}).get(key)}
+                if key != "id" and key not in suppressed and (
+                    value != (previous or {}).get(key)
+                    or (live_prev is not None and key in live_prev and value != live_prev[key])
+                )}
             send_mesh = mesh is not None and "mesh" not in suppressed and (
                 force or mesh_changed or previous is None)
             if force or changed_fields or send_mesh:
