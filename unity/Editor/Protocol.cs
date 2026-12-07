@@ -24,10 +24,7 @@ namespace BlenderUnityLive.Editor
         public string phase;
         public int meshTotal;
         public bool previewEnabled;
-        public bool previewShm;
         public string previewFormat;
-        public string previewShmName;
-        public int previewShmOffset;
         public int previewWidth;
         public int previewHeight;
         public int previewFps;

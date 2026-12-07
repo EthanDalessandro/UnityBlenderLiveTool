@@ -69,14 +69,8 @@ namespace BlenderUnityLive.Editor
             if (message.initialSource != null) { b.Append(",\"initialSource\":"); String(b, message.initialSource); }
             if (message.phase != null) { b.Append(",\"phase\":"); String(b, message.phase); }
             if (message.meshTotal != 0) b.Append(",\"meshTotal\":").Append(message.meshTotal);
-            if (message.type == "preview_request")
-            {
-                b.Append(",\"previewEnabled\":").Append(message.previewEnabled ? "true" : "false");
-                if (message.previewShm) b.Append(",\"previewShm\":true");
-            }
+            if (message.type == "preview_request") b.Append(",\"previewEnabled\":").Append(message.previewEnabled ? "true" : "false");
             if (message.previewFormat != null) { b.Append(",\"previewFormat\":"); String(b, message.previewFormat); }
-            if (message.previewShmName != null) { b.Append(",\"previewShmName\":"); String(b, message.previewShmName); }
-            if (message.previewShmOffset != 0) b.Append(",\"previewShmOffset\":").Append(message.previewShmOffset);
             if (message.previewWidth != 0) b.Append(",\"previewWidth\":").Append(message.previewWidth);
             if (message.previewHeight != 0) b.Append(",\"previewHeight\":").Append(message.previewHeight);
             if (message.previewFps != 0) b.Append(",\"previewFps\":").Append(message.previewFps);

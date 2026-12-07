@@ -750,8 +750,7 @@ class Bridge:
         if not self.progressive:
             return
         settings = self.scene.bul_settings
-        value = (settings.unity_preview, settings.preview_width, settings.preview_fps,
-                 settings.preview_quality, settings.preview_shm)
+        value = (settings.unity_preview, settings.preview_width, settings.preview_fps, settings.preview_quality)
         if value == self.preview_request:
             return
         self.preview_request = value
@@ -761,7 +760,6 @@ class Bridge:
             previewWidth=value[1],
             previewFps=value[2],
             previewQuality=value[3],
-            previewShm=value[4],
             previewFormat="rgba",
         ))
         if value[0]:
@@ -1707,8 +1705,6 @@ class BUL_Settings(bpy.types.PropertyGroup):
     preview_fps: IntProperty(name="FPS max", min=5, max=60, default=60)
     preview_quality: IntProperty(name="Qualité JPEG", min=40, max=95, default=82,
         description="Qualité utilisée lorsque le flux est transmis en JPEG")
-    preview_shm: BoolProperty(name="Mémoire partagée", default=True,
-        description="Transférer l’image d’aperçu par mémoire partagée plutôt que par TCP (Windows)")
     preview_overlay_x: IntProperty(name="Position X", default=16, min=0, max=16384)
     preview_overlay_y: IntProperty(name="Position Y", default=24, min=0, max=16384)
     preview_overlay_width: IntProperty(name="Taille d’affichage", default=480, min=120, max=4096)
@@ -1934,7 +1930,6 @@ class BUL_PT_panel(bpy.types.Panel):
             row = layout.row(align=True)
             row.prop(settings, "preview_fps")
             row.prop(settings, "preview_quality")
-            layout.prop(settings, "preview_shm")
             if settings.preview_mode == "WINDOW":
                 row = layout.row(align=True)
                 row.operator("bul.open_preview_docked", icon="VIEW_CAMERA")

@@ -948,7 +948,7 @@ namespace BlenderUnityLive.Editor
                     if (message.type == "preview_request")
                     {
                         LiveLinkPreview.Configure(message.previewEnabled, message.previewWidth, message.previewFps,
-                            message.previewQuality, message.previewFormat == "rgba", message.previewShm);
+                            message.previewQuality, message.previewFormat == "rgba");
                         if (!message.previewEnabled) ResumePrefabAutoSave();
                         continue;
                     }
