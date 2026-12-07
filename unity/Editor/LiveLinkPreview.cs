@@ -20,7 +20,8 @@ namespace BlenderUnityLive.Editor
         const int SynchronousFps = 15;
         const int ReadbackFailureLimit = 2;
         const double ReadbackRetryDelay = 2;
-        static bool enabled, preferAsync;
+        static volatile bool enabled;
+        static bool preferAsync;
         static bool rawSupported;
         static bool fallbackStatusSent;
         static int generation;

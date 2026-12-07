@@ -388,6 +388,7 @@ namespace BlenderUnityLive.Editor
         static int wakePending;
         static IntPtr editorHwnd;
         static uint mainThreadId;
+        static volatile bool editorFocused = true;
 
         [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
         [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
@@ -413,7 +414,7 @@ namespace BlenderUnityLive.Editor
         static void WakeEditorFromTransport()
         {
             IntPtr hwnd = editorHwnd;
-            if (hwnd == IntPtr.Zero || !LiveLinkPreview.IsEnabled || EditorApplication.isFocused) return;
+            if (hwnd == IntPtr.Zero || !LiveLinkPreview.IsEnabled || editorFocused) return;
             if (Interlocked.Exchange(ref wakePending, 1) != 0) return;
             PostMessage(hwnd, 0 /* WM_NULL */, IntPtr.Zero, IntPtr.Zero);
         }
@@ -532,6 +533,7 @@ namespace BlenderUnityLive.Editor
 
         static void OnEditorFocusChanged(bool focused)
         {
+            editorFocused = focused;
             if (!focused) return;
             ResumePrefabAutoSave();
             nextTick = 0;
@@ -927,6 +929,7 @@ namespace BlenderUnityLive.Editor
         static void Tick()
         {
             if (EditorApplication.isPlayingOrWillChangePlaymode || EditorApplication.isCompiling) return;
+            editorFocused = EditorApplication.isFocused;
             Interlocked.Exchange(ref wakePending, 0);
             RefreshEditorHwnd();
             double now = EditorApplication.timeSinceStartup;
