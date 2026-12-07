@@ -330,7 +330,8 @@ namespace BlenderUnityLive.Editor
                     continue;
                 Transform tr = state.Marker.transform;
                 if (prefab) RecordGestureStartTransform(tr);
-                if (!LiveLinkCodec.TryApplyLiveTransform(Root, state.Marker, incoming, state.Record.parentId, prefab))
+                if (!LiveLinkCodec.TryApplyLiveTransform(Root, state.Marker, incoming, state.Record.parentId, prefab,
+                        prefab ? gestureRecordedUndo : null))
                     continue;
                 // Re-capture through CaptureObject so baseline matches Unity's post-Transform floats bit-for-bit.
                 var captured = LiveLinkCodec.CaptureObject(Root, state.Marker, includeGeometry: false, includeMaterials: false);
@@ -340,6 +341,9 @@ namespace BlenderUnityLive.Editor
                 appliedAny = true;
             }
             if (!appliedAny) return;
+            if (prefab) PausePrefabAutoSave(now);
+            if (prefab && activeGestureGroup >= 0 && gestureModalActive && !message.modal)
+                FinalizeGesture();
             lastRemoteActivity = now;
             LiveLinkPreview.NoteRemoteChange(message, overwrite: true);
             pendingImmediatePreview = true;

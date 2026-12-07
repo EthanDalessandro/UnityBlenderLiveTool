@@ -283,7 +283,7 @@ namespace BlenderUnityLive.Editor
 
         /// <summary>Applies a fast-path transform delta using the exact same orientation rules as full sync.</summary>
         internal static bool TryApplyLiveTransform(LiveLinkRoot root, LiveLinkObject marker, ObjectRecord incoming,
-            string parentId, bool prefab)
+            string parentId, bool prefab, HashSet<Object> recordedUndo = null)
         {
             if (marker == null || incoming?.position == null || incoming.position.Length != 3 ||
                 incoming.rotation == null || incoming.rotation.Length != 4 ||
@@ -307,10 +307,11 @@ namespace BlenderUnityLive.Editor
             var scale = V3(incoming.scale);
             if (!t.localPosition.Equals(position) || !t.localRotation.Equals(rotation) || !t.localScale.Equals(scale))
             {
+                RecordChange(t, prefab, recordedUndo);
                 t.SetLocalPositionAndRotation(position, rotation);
                 t.localScale = scale;
                 EditorUtility.SetDirty(t);
-                if (!prefab) EditorSceneManager.MarkSceneDirty(root.gameObject.scene);
+                EditorSceneManager.MarkSceneDirty(root.gameObject.scene);
             }
             return true;
         }
