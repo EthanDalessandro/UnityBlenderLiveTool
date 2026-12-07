@@ -60,19 +60,23 @@ namespace BlenderUnityLive.Editor
         readonly struct FrameTiming
         {
             internal readonly double Stamp;
-            internal readonly float WaitMs, RenderMs;
+            internal readonly float WaitMs, RenderMs, ReadbackMs;
             internal readonly long Applied;
 
-            internal FrameTiming(double stamp, float waitMs, long applied, float renderMs = 0)
+            internal FrameTiming(double stamp, float waitMs, long applied, float renderMs = 0, float readbackMs = 0)
             {
                 Stamp = stamp;
                 WaitMs = waitMs;
                 Applied = applied;
                 RenderMs = renderMs;
+                ReadbackMs = readbackMs;
             }
 
+            internal FrameTiming WithRender(long renderStart, long renderEnd) =>
+                Stamp > 0 ? new FrameTiming(Stamp, WaitMs, renderEnd, Milliseconds(renderStart, renderEnd)) : this;
+
             internal FrameTiming Completed() =>
-                Stamp > 0 ? new FrameTiming(Stamp, WaitMs, Applied, Milliseconds(Applied, System.Diagnostics.Stopwatch.GetTimestamp())) : this;
+                Stamp > 0 ? new FrameTiming(Stamp, WaitMs, Applied, RenderMs, Milliseconds(Applied, System.Diagnostics.Stopwatch.GetTimestamp())) : this;
 
             internal void WriteTo(SyncMessage message)
             {
@@ -80,6 +84,7 @@ namespace BlenderUnityLive.Editor
                 message.stamp = Stamp;
                 message.unityWait = WaitMs;
                 message.unityRender = RenderMs;
+                message.unityReadback = ReadbackMs;
             }
         }
 
@@ -192,10 +197,12 @@ namespace BlenderUnityLive.Editor
                 int height = Mathf.Clamp(Mathf.RoundToInt(width / Mathf.Max(.1f, aspect) / 4f) * 4, 128, 1080);
                 // Single-sampled target avoids MSAA 4x + Graphics.Blit overhead on every preview frame.
                 PrepareTarget(capture, width, height, false);
+                long renderStart = System.Diagnostics.Stopwatch.GetTimestamp();
                 Render(camera, capture.Target);
+                long renderEnd = System.Diagnostics.Stopwatch.GetTimestamp();
                 RenderTexture source = capture.Target;
                 long id = ++captureId;
-                FrameTiming timing = pendingTiming;
+                FrameTiming timing = pendingTiming.WithRender(renderStart, renderEnd);
                 pendingTiming = default;
                 if (preferAsync)
                 {

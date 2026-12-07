@@ -45,6 +45,7 @@ namespace BlenderUnityLive.Editor
         public double stamp;
         public float unityWait;
         public float unityRender;
+        public float unityReadback;
         [NonSerialized] internal long arrived;
     }
 

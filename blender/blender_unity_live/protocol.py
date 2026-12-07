@@ -143,7 +143,7 @@ def validate(message):
     if kind == "hello":
         return
     if kind == "preview":
-        for key in ("stamp", "unityWait", "unityRender"):
+        for key in ("stamp", "unityWait", "unityRender", "unityReadback"):
             value = message.get(key, 0)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < 1e15:
                 raise ValueError("Mesure de latence invalide")

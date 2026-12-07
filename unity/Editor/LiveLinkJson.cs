@@ -88,6 +88,7 @@ namespace BlenderUnityLive.Editor
                 b.Append(",\"stamp\":").Append(message.stamp.ToString("R", CultureInfo.InvariantCulture));
                 b.Append(",\"unityWait\":"); Number(b, message.unityWait);
                 b.Append(",\"unityRender\":"); Number(b, message.unityRender);
+                b.Append(",\"unityReadback\":"); Number(b, message.unityReadback);
             }
             if (message.type == "sync")
             {

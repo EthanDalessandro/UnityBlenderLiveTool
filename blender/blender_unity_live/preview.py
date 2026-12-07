@@ -205,6 +205,7 @@ class CameraPreview:
                 stamp,
                 float(message.get("unityWait", 0.0)),
                 float(message.get("unityRender", 0.0)),
+                float(message.get("unityReadback", 0.0)),
                 t0 * 1000.0,
             )
         if decoded[0] == "jpg":
@@ -295,19 +296,19 @@ class CameraPreview:
         if timing is None:
             return
         self._pending_timing = None
-        stamp, unity_wait, unity_render, recv_ms = timing
+        stamp, unity_wait, unity_render, unity_readback, recv_ms = timing
         now_ms = time.perf_counter() * 1000.0
         e2e_ms = max(0.0, now_ms - stamp)
-        transport_ms = max(0.0, recv_ms - stamp - unity_wait - unity_render)
+        transport_ms = max(0.0, recv_ms - stamp - unity_wait - unity_render - unity_readback)
         blender_ms = prep_ms + upload_ms
-        self.metrics = (e2e_ms, unity_wait, unity_render, transport_ms, blender_ms)
+        self.metrics = (e2e_ms, unity_wait, unity_render, unity_readback, transport_ms, blender_ms)
 
     def _header_label(self, suffix=""):
         base = "APERÇU · CAMÉRA UNITY" + suffix
         if self.metrics is None:
             return base
-        e2e, u_wait, u_render, transport, blender = self.metrics
-        return f"{base} · {e2e:.0f}ms (U {u_wait:.0f}+{u_render:.0f} | T {transport:.0f} | B {blender:.0f})"
+        e2e, u_wait, u_render, u_readback, transport, blender = self.metrics
+        return f"{base} · {e2e:.0f}ms (U {u_wait:.0f}+{u_render:.0f}+{u_readback:.0f} | T {transport:.0f} | B {blender:.0f})"
 
     def _upload_pending(self):
         if self.pending is None:

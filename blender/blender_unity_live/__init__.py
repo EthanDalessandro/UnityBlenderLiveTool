@@ -54,7 +54,7 @@ _NAV_MODAL_PREFIXES = (
     "BUL_OT_",
 )
 MAX_PREVIEW_TRANSFORMS = 128
-PREVIEW_SYNC_WINDOW = 6
+PREVIEW_SYNC_WINDOW = 12
 RECV_CHUNK = 1024 * 1024
 RECV_BUDGET = 4 * 1024 * 1024
 # A raw preview frame in progress may exceed the regular budget so it is never split across UI ticks.
