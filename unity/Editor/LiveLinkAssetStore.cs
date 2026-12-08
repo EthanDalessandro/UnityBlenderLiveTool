@@ -273,7 +273,7 @@ namespace BlenderUnityLive.Editor
 
         internal static void ClearSessionProtection(Scene scene)
         {
-            if (!scene.IsValid()) return;
+            if (!scene.IsValid() || !scene.isLoaded) return;
             foreach (GameObject go in scene.GetRootGameObjects())
                 foreach (LiveLinkRoot root in go.GetComponentsInChildren<LiveLinkRoot>(true))
                     if (!PrefabUtility.IsPartOfPrefabInstance(root)) ClearSessionProtection(root);

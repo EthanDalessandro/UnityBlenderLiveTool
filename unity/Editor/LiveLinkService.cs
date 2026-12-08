@@ -235,7 +235,7 @@ namespace BlenderUnityLive.Editor
             EditorApplication.playModeStateChanged += PlayModeChanged;
             EditorSceneManager.activeSceneChangedInEditMode += ActiveSceneChanged;
             EditorSceneManager.sceneSaved += OnSceneSaved;
-            EditorSceneManager.sceneClosed += OnSceneClosed;
+            EditorSceneManager.sceneClosing += OnSceneClosing;
             PrefabStage.prefabStageOpened += OnPrefabStageOpened;
             PrefabStage.prefabStageClosing += OnPrefabStageClosing;
             PrefabStage.prefabSaving += OnPrefabSaving;
@@ -631,7 +631,7 @@ namespace BlenderUnityLive.Editor
             if (pruned) LiveLinkCodec.SaveAssets();
         }
 
-        static void OnSceneClosed(Scene scene) => LiveLinkAssetStore.ClearSessionProtection(scene);
+        static void OnSceneClosing(Scene scene, bool removingScene) => LiveLinkAssetStore.ClearSessionProtection(scene);
 
         static void ProtectOpenTargets()
         {
