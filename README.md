@@ -53,4 +53,4 @@ https://github.com/EthanDalessandro/UnityBlenderLiveTool.git?path=/unity
 
 ## Licence
 
-MIT — voir [LICENSE.md](LICENSE.md).
+Propriétaire gratuite (usage autorisé, vente/modification/redistribution interdites) — voir [LICENSE.md](LICENSE.md).
